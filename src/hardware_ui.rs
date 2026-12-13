@@ -10,14 +10,8 @@ use eframe::egui;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-pub fn show_gpu(ui: &mut egui::Ui, data: &Hardware, processes: &[Process], reveal: bool) {
-    theme::card_row(ui, 2, theme::card(14), |index, ui| {
-        if index == 0 {
-            gpu_card(ui, data, reveal);
-        } else {
-            show_gpu_processes(ui, data, processes);
-        }
-    });
+pub fn show_gpu(ui: &mut egui::Ui, data: &Hardware, reveal: bool) {
+    gpu_card(ui, data, reveal);
 }
 
 pub fn show_sensor_source(
@@ -311,27 +305,13 @@ fn gpu_card(ui: &mut egui::Ui, data: &Hardware, reveal: bool) {
         });
 }
 
-fn show_gpu_processes(ui: &mut egui::Ui, data: &Hardware, processes: &[Process]) {
-    ui.heading("Топ процессов GPU");
-    let sort_id = ui.make_persistent_id("gpu-sort-by-memory");
-    let mut by_memory = ui.data_mut(|data| data.get_temp::<bool>(sort_id).unwrap_or(false));
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut by_memory, false, "По GPU");
-        ui.selectable_value(&mut by_memory, true, "По видеопамяти");
-    });
-    ui.data_mut(|data| data.insert_temp(sort_id, by_memory));
-
-    let mut rows: Vec<_> = data
-        .gpu_processes
-        .iter()
-        .filter(|(_, usage)| {
-            if by_memory {
-                usage.dedicated.is_some_and(|size| size > 0)
-            } else {
-                usage.utilization.is_some_and(|load| load > 0.0)
-            }
-        })
-        .collect();
+pub fn show_gpu_processes(
+    ui: &mut egui::Ui,
+    data: &Hardware,
+    processes: &[Process],
+    by_memory: bool,
+) {
+    let rows = rank_gpu_processes(data, by_memory);
     if rows.is_empty() {
         let has_data = data.gpu_processes.values().any(|usage| {
             if by_memory {
@@ -350,6 +330,41 @@ fn show_gpu_processes(ui: &mut egui::Ui, data: &Hardware, processes: &[Process])
         );
         return;
     }
+    let name_width = (ui.available_width() - 150.0).max(70.0);
+    egui::Grid::new("gpu-processes")
+        .striped(true)
+        .show(ui, |ui| {
+            for title in ["Процесс", "GPU", "Видеопамять"] {
+                ui.colored_label(theme::MUTED, title);
+            }
+            ui.end_row();
+            for (pid, usage) in rows.into_iter().take(6) {
+                let name = gpu_process_name(processes, pid);
+                ui.add_sized([name_width, 0.0], egui::Label::new(&name).truncate())
+                    .on_hover_text(format!("{name} · PID {pid}"));
+                ui.monospace(percent(usage.utilization));
+                ui.monospace(memory(usage.dedicated));
+                ui.end_row();
+            }
+        });
+}
+
+pub(crate) fn rank_gpu_processes(
+    data: &Hardware,
+    by_memory: bool,
+) -> Vec<(u32, &crate::hardware::GpuProcess)> {
+    let mut rows: Vec<_> = data
+        .gpu_processes
+        .iter()
+        .filter(|(_, usage)| {
+            if by_memory {
+                usage.dedicated.is_some_and(|size| size > 0)
+            } else {
+                usage.utilization.is_some_and(|load| load > 0.0)
+            }
+        })
+        .map(|(&pid, usage)| (pid, usage))
+        .collect();
     if by_memory {
         rows.sort_by_key(|(_, usage)| std::cmp::Reverse(usage.dedicated));
     } else {
@@ -359,23 +374,7 @@ fn show_gpu_processes(ui: &mut egui::Ui, data: &Hardware, processes: &[Process])
                 .total_cmp(&a.utilization.unwrap_or_default())
         });
     }
-    let name_width = (ui.available_width() - 150.0).max(70.0);
-    egui::Grid::new("gpu-processes")
-        .striped(true)
-        .show(ui, |ui| {
-            for title in ["Процесс", "GPU", "Видеопамять"] {
-                ui.colored_label(theme::MUTED, title);
-            }
-            ui.end_row();
-            for (&pid, usage) in rows.into_iter().take(6) {
-                let name = gpu_process_name(processes, pid);
-                ui.add_sized([name_width, 0.0], egui::Label::new(&name).truncate())
-                    .on_hover_text(format!("{name} · PID {pid}"));
-                ui.monospace(percent(usage.utilization));
-                ui.monospace(memory(usage.dedicated));
-                ui.end_row();
-            }
-        });
+    rows
 }
 
 pub(crate) fn gpu_process_name(processes: &[Process], pid: u32) -> String {

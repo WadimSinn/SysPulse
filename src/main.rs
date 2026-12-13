@@ -244,7 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tray_error,
                 #[cfg(windows)]
                 settings_dirty: None,
-                memory_processes: false,
+                process_sort: ProcessSort::Cpu,
                 process_filter: String::new(),
                 history_minutes: 1.0,
                 history_metric: HistoryMetric::Cpu,
@@ -292,7 +292,7 @@ struct Dashboard {
     tray_error: Option<String>,
     #[cfg(windows)]
     settings_dirty: Option<Instant>,
-    memory_processes: bool,
+    process_sort: ProcessSort,
     process_filter: String,
     history_minutes: f64,
     history_metric: HistoryMetric,
@@ -406,6 +406,10 @@ impl eframe::App for Dashboard {
         #[cfg(windows)]
         let mut settings = self.settings.lock().unwrap();
         #[cfg(windows)]
+        if jump_panel == Some(settings::Panel::Gpu) && !settings.is_visible(settings::Panel::Gpu) {
+            self.widget_panel = jump_panel;
+        }
+        #[cfg(windows)]
         let mut alert_manager = self.alerts.lock().unwrap();
         #[cfg(windows)]
         let panels: Vec<_> = settings
@@ -475,11 +479,13 @@ impl eframe::App for Dashboard {
                         show_load_overview(ui, &monitor.snapshot);
                         show_activity_overview(
                             ui,
-                            &monitor.snapshot,
+                            &monitor,
+                            now,
                             settings.is_visible(settings::Panel::Network)
                                 || self.widget_panel == Some(settings::Panel::Network),
                             &mut self.sensor_start_error,
                             &mut self.sensor_start_pending,
+                            &mut self.dashboard_jump,
                         );
                         if let Some(error) = &self.tray_error {
                             ui.colored_label(theme::DISK, format!("Трей недоступен: {error}"));
@@ -494,7 +500,7 @@ impl eframe::App for Dashboard {
                             jump_panel,
                             visible_panels: &panels,
                             widget: &self.widget,
-                            memory_processes: &mut self.memory_processes,
+                            process_sort: &mut self.process_sort,
                             process_filter: &mut self.process_filter,
                             storage_health: &mut self.storage_health,
                             game_mode: &mut self.game_mode,
@@ -507,7 +513,7 @@ impl eframe::App for Dashboard {
                             settings::Panel::DiskSpeeds,
                             settings::Panel::Storage,
                         ];
-                        let process_group = [settings::Panel::Processes, settings::Panel::Cores];
+                        let hardware_pair = [settings::Panel::Gpu, settings::Panel::Cores];
                         let mut shown = Vec::new();
                         for &panel in &panels {
                             if panel == settings::Panel::Network || shown.contains(&panel) {
@@ -522,18 +528,29 @@ impl eframe::App for Dashboard {
                                     .unwrap_or(panel);
                                 show_dashboard_panel(target, ui, &monitor, now, &mut panel_ui);
                                 shown.extend(disk_group);
-                            } else if process_group.contains(&panel) {
+                            } else if panel == settings::Panel::Processes {
+                                show_dashboard_panel(panel, ui, &monitor, now, &mut panel_ui);
                                 show_dashboard_pair(
                                     ui,
                                     &panels,
-                                    process_group,
+                                    hardware_pair,
                                     &monitor,
                                     now,
                                     &mut panel_ui,
                                 );
-                                shown.extend(process_group);
-                            } else if panel == settings::Panel::Gpu {
-                                show_dashboard_panel(panel, ui, &monitor, now, &mut panel_ui);
+                                shown.extend(hardware_pair);
+                            } else if hardware_pair.contains(&panel) {
+                                if !panels.contains(&settings::Panel::Processes) {
+                                    show_dashboard_pair(
+                                        ui,
+                                        &panels,
+                                        hardware_pair,
+                                        &monitor,
+                                        now,
+                                        &mut panel_ui,
+                                    );
+                                    shown.extend(hardware_pair);
+                                }
                             } else {
                                 show_dashboard_group(
                                     ui,
@@ -568,7 +585,7 @@ impl eframe::App for Dashboard {
                             process_panel(
                                 ui,
                                 data,
-                                &mut self.memory_processes,
+                                &mut self.process_sort,
                                 &mut self.process_filter,
                             );
                         });
@@ -1223,7 +1240,20 @@ fn show_load_overview(ui: &mut egui::Ui, data: &metrics::Snapshot) {
         ("Оперативная память", data.memory_percent(), theme::RAM),
         ("Видеокарта", gpu, theme::GPU),
     ];
-    theme::card_row(ui, tiles.len(), theme::card(10), |index, ui| {
+    overview_cards(ui, 4, |index, ui| {
+        if index == tiles.len() {
+            let minutes = sysinfo::System::uptime() / 60;
+            let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+            ui.strong("Время работы Windows");
+            let time = if days == 0 {
+                format!("{hours} ч {minutes:02} мин")
+            } else {
+                format!("{days} д {hours:02} ч")
+            };
+            ui.label(egui::RichText::new(time).monospace().strong().size(24.0));
+            ui.colored_label(theme::MUTED, "С запуска системы");
+            return;
+        }
         let (mut title, load, accent) = tiles[index];
         if index == 1 && ui.available_width() < 180.0 {
             title = "Память";
@@ -1290,91 +1320,165 @@ fn show_load_overview(ui: &mut egui::Ui, data: &metrics::Snapshot) {
 #[cfg(windows)]
 fn show_activity_overview(
     ui: &mut egui::Ui,
-    data: &metrics::Snapshot,
+    monitor: &Monitor,
+    now: Instant,
     show_network: bool,
     sensor_error: &mut Option<String>,
     sensor_pending: &mut Option<Instant>,
+    jump: &mut Option<settings::Panel>,
 ) {
     use metrics::sum_rates;
+    let data = &monitor.snapshot;
     let readings = hardware_ui::readings(&data.hardware.sensors);
     let [_, _, _, fan] = hardware_ui::sensor_summary(readings);
     let network = &data.networks;
-    theme::card_row(
-        ui,
-        if show_network { 3 } else { 2 },
-        theme::card(10),
-        |index, ui| match index {
-            0 => {
-                ui.strong("Охлаждение");
-                overview_metric(
-                    ui,
-                    "Вентилятор",
-                    fan.map_or_else(|| "—".into(), |(_, value)| format!("{value:.0} об/мин")),
-                );
-                if let Some((sensor, _)) = fan {
-                    ui.colored_label(theme::MUTED, &sensor.name)
-                        .on_hover_text(&sensor.device);
-                }
-                hardware_ui::show_sensor_source(ui, &data.hardware, sensor_error, sensor_pending);
-                let fans: Vec<_> = readings
-                    .iter()
-                    .filter_map(|reading| {
-                        if reading.kind != "Вентилятор" {
-                            return None;
-                        }
-                        Some((reading, hardware_ui::sensor_number(&reading.value, "RPM")?))
-                    })
-                    .collect();
-                if fans.len() > 1 {
-                    ui.collapsing("Вентиляторы и помпы", |ui| {
-                        for (sensor, value) in fans {
-                            hardware_ui::show_sensor_value(
-                                ui,
-                                &sensor.name,
-                                "об/мин",
-                                Some((sensor, value)),
-                            );
-                        }
-                    });
-                }
+    let tiles: &[usize] = if show_network {
+        &[0, 1, 2, 3]
+    } else {
+        &[0, 1, 3]
+    };
+    overview_cards(ui, tiles.len(), |index, ui| match tiles[index] {
+        0 => {
+            ui.strong("Охлаждение");
+            overview_metric(
+                ui,
+                "Вентилятор",
+                fan.map_or_else(|| "—".into(), |(_, value)| format!("{value:.0} об/мин")),
+            );
+            if let Some((sensor, _)) = fan {
+                ui.colored_label(theme::MUTED, &sensor.name)
+                    .on_hover_text(&sensor.device);
             }
-            1 => {
-                ui.strong("Мощность");
-                let thermal = crate::sensors::thermal_sample(&data.hardware.sensors);
-                for (label, power) in [("CPU", thermal.cpu_power), ("GPU", thermal.gpu_power)] {
-                    overview_metric(
-                        ui,
-                        label,
-                        power.map_or_else(|| "—".into(), |value| format!("{value:.1} Вт")),
-                    );
-                }
+            hardware_ui::show_sensor_source(ui, &data.hardware, sensor_error, sensor_pending);
+            let fans: Vec<_> = readings
+                .iter()
+                .filter_map(|reading| {
+                    if reading.kind != "Вентилятор" {
+                        return None;
+                    }
+                    Some((reading, hardware_ui::sensor_number(&reading.value, "RPM")?))
+                })
+                .collect();
+            if fans.len() > 1 {
+                ui.collapsing("Вентиляторы и помпы", |ui| {
+                    for (sensor, value) in fans {
+                        hardware_ui::show_sensor_value(
+                            ui,
+                            &sensor.name,
+                            "об/мин",
+                            Some((sensor, value)),
+                        );
+                    }
+                });
             }
-            _ => {
-                ui.strong("Сеть");
-                network_overview_rate(
-                    ui,
-                    "Приём",
-                    "Вх.",
-                    rate(sum_rates(
-                        network.iter().filter_map(|adapter| adapter.received),
-                    )),
-                );
-                network_overview_rate(
-                    ui,
-                    "Отправка",
-                    "Исх.",
-                    rate(sum_rates(
-                        network.iter().filter_map(|adapter| adapter.transmitted),
-                    )),
-                );
-                if let [adapter] = network.as_slice() {
-                    ui.colored_label(theme::MUTED, &adapter.name);
-                } else if network.len() > 1 {
-                    network_card(ui, network, false);
-                }
+        }
+        1 => {
+            if ui
+                .link(egui::RichText::new("Графические процессоры").strong())
+                .on_hover_text("Открыть сведения о видеокарте")
+                .clicked()
+            {
+                *jump = Some(settings::Panel::Gpu);
+                ui.ctx().request_repaint();
             }
-        },
-    );
+            show_gpu_leaders(ui, data);
+        }
+        2 => {
+            ui.strong("Сеть");
+            network_overview_rate(
+                ui,
+                "Приём",
+                "Вх.",
+                rate(sum_rates(
+                    network.iter().filter_map(|adapter| adapter.received),
+                )),
+            );
+            network_overview_rate(
+                ui,
+                "Отправка",
+                "Исх.",
+                rate(sum_rates(
+                    network.iter().filter_map(|adapter| adapter.transmitted),
+                )),
+            );
+            if let [adapter] = network.as_slice() {
+                ui.colored_label(theme::MUTED, &adapter.name);
+            } else if network.len() > 1 {
+                network_card(ui, network, false);
+            }
+        }
+        _ => {
+            ui.strong("Пики за 15 минут");
+            let samples = monitor.history.iter().rev().take_while(|sample| {
+                now.saturating_duration_since(sample.time) <= std::time::Duration::from_secs(900)
+            });
+            let cpu = samples
+                .clone()
+                .filter_map(|sample| sample.cpu)
+                .reduce(f32::max);
+            let gpu = samples.filter_map(|sample| sample.gpu).reduce(f32::max);
+            overview_metric(ui, "CPU", percent(cpu));
+            overview_metric(ui, "GPU", percent(gpu));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn show_gpu_leaders(ui: &mut egui::Ui, data: &metrics::Snapshot) {
+    let processes = &data.hardware.gpu_processes;
+    let busiest = processes
+        .iter()
+        .filter_map(|(&pid, usage)| {
+            usage
+                .utilization
+                .filter(|&value| value > 0.0)
+                .map(|value| (pid, value))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    let largest = processes
+        .iter()
+        .filter_map(|(&pid, usage)| {
+            usage
+                .dedicated
+                .filter(|&bytes| bytes > 0)
+                .map(|bytes| (pid, bytes))
+        })
+        .max_by_key(|&(_, bytes)| bytes);
+    for (label, leader) in [
+        (
+            "Загрузка",
+            busiest.map(|(pid, value)| (pid, percent(Some(value)))),
+        ),
+        (
+            "Видеопамять",
+            largest.map(|(pid, bytes)| (pid, memory(Some(bytes)))),
+        ),
+    ] {
+        let value = leader
+            .as_ref()
+            .map_or_else(|| "—".into(), |(_, value)| value.clone());
+        overview_metric(ui, label, value);
+        if let Some((pid, _)) = leader {
+            let name = hardware_ui::gpu_process_name(&data.by_memory, pid);
+            ui.add(egui::Label::new(egui::RichText::new(&name).color(theme::MUTED)).truncate())
+                .on_hover_text(format!("{name} · PID {pid}"));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn overview_cards(ui: &mut egui::Ui, count: usize, mut show: impl FnMut(usize, &mut egui::Ui)) {
+    let columns = if ui.available_width() >= 820.0 { 4 } else { 2 };
+    for start in (0..count).step_by(columns) {
+        theme::card_row(
+            ui,
+            columns.min(count - start),
+            theme::card(10),
+            |index, ui| {
+                show(start + index, ui);
+            },
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -1431,7 +1535,7 @@ struct DashboardUiState<'a> {
     jump_panel: Option<settings::Panel>,
     visible_panels: &'a [settings::Panel],
     widget: &'a widget::Widget,
-    memory_processes: &'a mut bool,
+    process_sort: &'a mut ProcessSort,
     process_filter: &'a mut String,
     storage_health: &'a mut storage_health::StorageHealth,
     game_mode: &'a mut game_mode::GameMode,
@@ -1462,13 +1566,13 @@ fn show_dashboard_panel(
         Panel::Volumes | Panel::DiskSpeeds | Panel::Storage => {
             state.storage_health.show(ui, data, state.visible_panels)
         }
-        Panel::Gpu => hardware_ui::show_gpu(ui, &data.hardware, &data.by_memory, reveal),
+        Panel::Gpu => hardware_ui::show_gpu(ui, &data.hardware, reveal),
         Panel::Network => network_card(ui, &data.networks, reveal),
         Panel::GameMode => state.game_mode.show(ui),
         Panel::Processes => process_panel(
             ui,
             data,
-            state.memory_processes,
+            state.process_sort,
             state.process_filter,
             state.widget,
         ),
@@ -1548,17 +1652,62 @@ fn show_dashboard_sections(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessSort {
+    Cpu,
+    Ram,
+    #[cfg(windows)]
+    Gpu,
+    #[cfg(windows)]
+    Vram,
+}
+
 fn process_panel(
     ui: &mut egui::Ui,
     data: &metrics::Snapshot,
-    memory_processes: &mut bool,
+    process_sort: &mut ProcessSort,
     process_filter: &mut String,
     #[cfg(windows)] widget: &widget::Widget,
 ) {
+    #[cfg(windows)]
+    {
+        let id = ui.make_persistent_id("process-ranking-details");
+        let mut open = ui.data_mut(|data| data.get_temp::<bool>(id).unwrap_or_default());
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Топ процессов");
+            ui.toggle_value(&mut open, "Подробный список");
+        });
+        overview_cards(ui, 4, |index, ui| {
+            let (metric, label, accent) = [
+                (ProcessSort::Cpu, "CPU", theme::CPU),
+                (ProcessSort::Ram, "RAM", theme::RAM),
+                (ProcessSort::Gpu, "GPU", theme::GPU),
+                (ProcessSort::Vram, "Видеопамять", theme::GPU),
+            ][index];
+            if ui
+                .link(egui::RichText::new(label).color(accent).strong())
+                .clicked()
+            {
+                *process_sort = metric;
+                open = true;
+            }
+            show_process_leaders(ui, data, metric);
+        });
+        ui.data_mut(|data| data.insert_temp(id, open));
+        if !open {
+            return;
+        }
+    }
     ui.horizontal_wrapped(|ui| {
+        #[cfg(not(windows))]
         ui.heading("Топ процессов");
-        ui.selectable_value(memory_processes, false, "По CPU");
-        ui.selectable_value(memory_processes, true, "По памяти");
+        ui.selectable_value(process_sort, ProcessSort::Cpu, "CPU");
+        ui.selectable_value(process_sort, ProcessSort::Ram, "RAM");
+        #[cfg(windows)]
+        {
+            ui.selectable_value(process_sort, ProcessSort::Gpu, "GPU");
+            ui.selectable_value(process_sort, ProcessSort::Vram, "Видеопамять");
+        }
     });
     #[cfg(windows)]
     let pinned = widget.pinned_process();
@@ -1571,10 +1720,20 @@ fn process_panel(
             }
         });
     }
+    #[cfg(windows)]
+    if matches!(process_sort, ProcessSort::Gpu | ProcessSort::Vram) {
+        hardware_ui::show_gpu_processes(
+            ui,
+            &data.hardware,
+            &data.by_memory,
+            *process_sort == ProcessSort::Vram,
+        );
+        return;
+    }
     ui.add(egui::TextEdit::singleline(process_filter).hint_text("Поиск по имени или PID"));
     process_table(
         ui,
-        if *memory_processes {
+        if *process_sort == ProcessSort::Ram {
             &data.by_memory
         } else {
             &data.by_cpu
@@ -1586,6 +1745,62 @@ fn process_panel(
         #[cfg(windows)]
         pinned.as_deref(),
     );
+}
+
+#[cfg(windows)]
+fn show_process_leaders(ui: &mut egui::Ui, data: &metrics::Snapshot, metric: ProcessSort) {
+    let rows: Vec<_> = match metric {
+        ProcessSort::Cpu => data
+            .by_cpu
+            .iter()
+            .filter(|process| process.cpu > 0.0)
+            .take(4)
+            .map(|process| (process.name.clone(), percent(Some(process.cpu))))
+            .collect(),
+        ProcessSort::Ram => data
+            .by_memory
+            .iter()
+            .filter(|process| process.memory > 0)
+            .take(4)
+            .map(|process| (process.name.clone(), memory(Some(process.memory))))
+            .collect(),
+        ProcessSort::Gpu | ProcessSort::Vram => {
+            hardware_ui::rank_gpu_processes(&data.hardware, metric == ProcessSort::Vram)
+                .into_iter()
+                .take(4)
+                .map(|(pid, usage)| {
+                    let name = hardware_ui::gpu_process_name(&data.by_memory, pid);
+                    let value = if metric == ProcessSort::Vram {
+                        memory(usage.dedicated)
+                    } else {
+                        percent(usage.utilization)
+                    };
+                    (name, value)
+                })
+                .collect()
+        }
+    };
+    if rows.is_empty() {
+        ui.colored_label(theme::MUTED, "Нет данных");
+    }
+    for (name, value) in rows {
+        theme::value_row(
+            ui,
+            |ui| {
+                let name_width = (ui.available_width() - 88.0).max(38.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_width, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(name_width);
+                        ui.add(egui::Label::new(&name).truncate())
+                            .on_hover_text(&name);
+                    },
+                );
+            },
+            &value,
+        );
+    }
 }
 
 fn cores_panel(ui: &mut egui::Ui, data: &metrics::Snapshot) {
