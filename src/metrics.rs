@@ -11,6 +11,16 @@ const LEGACY_HISTORY_HEADER: &str = "timestamp_unix_ms,cpu_percent,memory_percen
 const HISTORY_HEADER: &str = "timestamp_unix_ms,cpu_percent,memory_percent,gpu_percent,temperature_max_c,cpu_package_w,gpu_power_w,fan_max_rpm";
 const HISTORY_CLEANUP_INTERVAL: Duration = Duration::from_secs(3_600);
 
+pub fn sum_rates(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut total = 0.0;
+    let mut any = false;
+    for value in values {
+        total += value;
+        any = true;
+    }
+    any.then_some(total)
+}
+
 #[derive(Clone)]
 pub struct Volume {
     pub mount: String,

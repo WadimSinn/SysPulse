@@ -12,6 +12,8 @@ pub const GPU: Color32 = Color32::from_rgb(255, 190, 92);
 pub const NETWORK: Color32 = Color32::from_rgb(184, 150, 255);
 pub const DISK: Color32 = Color32::from_rgb(255, 128, 145);
 pub const TEMP: Color32 = Color32::from_rgb(255, 154, 104);
+#[cfg(windows)]
+pub const ALERT: Color32 = Color32::from_rgb(255, 109, 117);
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);

@@ -234,6 +234,33 @@ impl StorageHealth {
                             temperature,
                             &self.history,
                         );
+                        let controller = disk_readings(sensors, number)
+                            .filter(|reading| reading.kind == "Температура")
+                            .filter(|reading| {
+                                matches!(
+                                    reading.name.as_str(),
+                                    "Controller Temperature" | "NVMe Controller Temperature"
+                                )
+                            })
+                            .find_map(|reading| {
+                                Some((
+                                    reading,
+                                    crate::sensors::temperature_celsius(&reading.value)?,
+                                ))
+                            });
+                        crate::hardware_ui::show_sensor_value(
+                            ui,
+                            "Контроллер NVMe",
+                            "°C",
+                            controller,
+                        );
+                        let life = disk_readings(sensors, number)
+                            .filter(|reading| reading.kind == "Оставшийся ресурс")
+                            .find_map(|reading| {
+                                let value = crate::hardware_ui::sensor_number(&reading.value, "%")?;
+                                (value <= 100.0).then_some((reading, value))
+                            });
+                        crate::hardware_ui::show_sensor_value(ui, "Оставшийся ресурс", "%", life);
                         smart_readings(ui, sensors, number, &self.history);
                     }
                 });

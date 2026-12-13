@@ -410,6 +410,17 @@ impl eframe::App for Dashboard {
         egui::CentralPanel::default()
             .frame(theme::canvas(18))
             .show(ctx, |ui| {
+                for (style, size) in [
+                    (egui::TextStyle::Small, 13.0),
+                    (egui::TextStyle::Body, 16.0),
+                    (egui::TextStyle::Button, 16.0),
+                    (egui::TextStyle::Monospace, 15.0),
+                    (egui::TextStyle::Heading, 22.0),
+                ] {
+                    if let Some(font) = ui.style_mut().text_styles.get_mut(&style) {
+                        font.size = size;
+                    }
+                }
                 #[cfg(windows)]
                 {
                     ui.horizontal_wrapped(|ui| {
@@ -421,7 +432,13 @@ impl eframe::App for Dashboard {
                 }
                 let scroll = egui::ScrollArea::vertical().id_salt("dashboard");
                 #[cfg(windows)]
-                let scroll = if matches!(destination, Some(widget::Destination::Overview)) {
+                let scroll = if matches!(
+                    destination,
+                    Some(
+                        widget::Destination::Overview
+                            | widget::Destination::Panel(settings::Panel::Network)
+                    )
+                ) {
                     scroll.vertical_scroll_offset(0.0)
                 } else {
                     scroll
@@ -440,20 +457,16 @@ impl eframe::App for Dashboard {
                     );
                     #[cfg(windows)]
                     {
-                        let active_warnings = alert_manager.has_active();
-                        if active_warnings {
-                            alerts::show(ui, &mut alert_manager);
-                        }
+                        alerts::show(ui, &mut alert_manager);
                         show_load_overview(ui, &monitor.snapshot);
-                        hardware_ui::show_sensors(
+                        show_activity_overview(
                             ui,
-                            &monitor.snapshot.hardware,
+                            &monitor.snapshot,
+                            settings.is_visible(settings::Panel::Network)
+                                || self.widget_panel == Some(settings::Panel::Network),
                             &mut self.sensor_start_error,
                             &mut self.sensor_start_pending,
                         );
-                        if !active_warnings {
-                            alerts::show(ui, &mut alert_manager);
-                        }
                         if let Some(error) = &self.tray_error {
                             ui.colored_label(theme::DISK, format!("Трей недоступен: {error}"));
                         }
@@ -492,12 +505,9 @@ impl eframe::App for Dashboard {
                             settings::Panel::Storage,
                         ];
                         let process_group = [settings::Panel::Processes, settings::Panel::Cores];
-                        let network_group = [settings::Panel::Network, settings::Panel::GameMode];
-                        let processes_visible =
-                            process_group.iter().any(|panel| panels.contains(panel));
                         let mut shown = Vec::new();
                         for &panel in &panels {
-                            if shown.contains(&panel) {
+                            if panel == settings::Panel::Network || shown.contains(&panel) {
                                 continue;
                             }
                             if panel == settings::Panel::History {
@@ -519,28 +529,7 @@ impl eframe::App for Dashboard {
                                     now,
                                     &mut panel_ui,
                                 );
-                                show_dashboard_pair(
-                                    ui,
-                                    &panels,
-                                    network_group,
-                                    &monitor,
-                                    now,
-                                    &mut panel_ui,
-                                );
                                 shown.extend(process_group);
-                                shown.extend(network_group);
-                            } else if network_group.contains(&panel) {
-                                if !processes_visible {
-                                    show_dashboard_pair(
-                                        ui,
-                                        &panels,
-                                        network_group,
-                                        &monitor,
-                                        now,
-                                        &mut panel_ui,
-                                    );
-                                    shown.extend(network_group);
-                                }
                             } else if panel == settings::Panel::Gpu {
                                 show_dashboard_panel(panel, ui, &monitor, now, &mut panel_ui);
                             } else {
@@ -801,7 +790,7 @@ fn show_history_panel(
         ui.label(
             egui::RichText::new(&chart.details)
                 .color(theme::MUTED)
-                .size(10.0),
+                .size(13.0),
         );
         if chart.lines.len() > 1 {
             ui.horizontal_wrapped(|ui| {
@@ -1029,7 +1018,7 @@ fn disk_card(ui: &mut egui::Ui, volumes: &[metrics::Volume], reveal: bool) {
 
 fn network_card(ui: &mut egui::Ui, networks: &[metrics::Network], reveal: bool) {
     egui::CollapsingHeader::new("Сетевые адаптеры")
-        .default_open(true)
+        .default_open(cfg!(not(windows)))
         .open(reveal.then_some(true))
         .show(ui, |ui| {
             if networks.is_empty() {
@@ -1239,7 +1228,7 @@ fn show_load_overview(ui: &mut egui::Ui, data: &metrics::Snapshot) {
             egui::RichText::new(percent(load))
                 .monospace()
                 .strong()
-                .size(27.0),
+                .size(30.0),
         );
         theme::meter(ui, load, accent);
         match index {
@@ -1272,9 +1261,116 @@ fn show_load_overview(ui: &mut egui::Ui, data: &metrics::Snapshot) {
                         .and_then(|gpu| gpu.dedicated)
                         .map_or_else(|| "—".into(), gib);
                     ui.colored_label(theme::MUTED, format!("Видеопамять {memory}"));
+                    if let Some(gpu) = adapter {
+                        let [clock, memory_temp, _] =
+                            hardware_ui::gpu_extra_readings(&data.hardware, &gpu.name);
+                        hardware_ui::show_sensor_value(ui, "Частота ядра", "МГц", clock);
+                        hardware_ui::show_sensor_value(
+                            ui,
+                            "Температура видеопамяти",
+                            "°C",
+                            memory_temp,
+                        );
+                    }
                 }
             }
         }
+    });
+}
+
+#[cfg(windows)]
+fn show_activity_overview(
+    ui: &mut egui::Ui,
+    data: &metrics::Snapshot,
+    show_network: bool,
+    sensor_error: &mut Option<String>,
+    sensor_pending: &mut Option<Instant>,
+) {
+    use metrics::sum_rates;
+    let readings = hardware_ui::readings(&data.hardware.sensors);
+    let [_, _, _, fan] = hardware_ui::sensor_summary(readings);
+    let network = &data.networks;
+    theme::card_row(
+        ui,
+        if show_network { 3 } else { 2 },
+        theme::card(12),
+        |index, ui| match index {
+            0 => {
+                ui.strong("Охлаждение");
+                overview_metric(
+                    ui,
+                    "Вентилятор",
+                    fan.map_or_else(|| "—".into(), |(_, value)| format!("{value:.0} об/мин")),
+                );
+                if let Some((sensor, _)) = fan {
+                    ui.colored_label(theme::MUTED, &sensor.name)
+                        .on_hover_text(&sensor.device);
+                }
+                hardware_ui::show_sensor_source(ui, &data.hardware, sensor_error, sensor_pending);
+                let fans: Vec<_> = readings
+                    .iter()
+                    .filter_map(|reading| {
+                        if reading.kind != "Вентилятор" {
+                            return None;
+                        }
+                        Some((reading, hardware_ui::sensor_number(&reading.value, "RPM")?))
+                    })
+                    .collect();
+                if fans.len() > 1 {
+                    ui.collapsing("Вентиляторы и помпы", |ui| {
+                        for (sensor, value) in fans {
+                            hardware_ui::show_sensor_value(
+                                ui,
+                                &sensor.name,
+                                "об/мин",
+                                Some((sensor, value)),
+                            );
+                        }
+                    });
+                }
+            }
+            1 => {
+                ui.strong("Мощность");
+                let thermal = crate::sensors::thermal_sample(&data.hardware.sensors);
+                for (label, power) in [("CPU", thermal.cpu_power), ("GPU", thermal.gpu_power)] {
+                    overview_metric(
+                        ui,
+                        label,
+                        power.map_or_else(|| "—".into(), |value| format!("{value:.1} Вт")),
+                    );
+                }
+            }
+            _ => {
+                ui.strong("Сеть");
+                overview_metric(
+                    ui,
+                    "Приём",
+                    rate(sum_rates(
+                        network.iter().filter_map(|adapter| adapter.received),
+                    )),
+                );
+                overview_metric(
+                    ui,
+                    "Отправка",
+                    rate(sum_rates(
+                        network.iter().filter_map(|adapter| adapter.transmitted),
+                    )),
+                );
+                if let [adapter] = network.as_slice() {
+                    ui.colored_label(theme::MUTED, &adapter.name);
+                } else if network.len() > 1 {
+                    network_card(ui, network, false);
+                }
+            }
+        },
+    );
+}
+
+#[cfg(windows)]
+fn overview_metric(ui: &mut egui::Ui, label: &str, value: String) {
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(theme::MUTED, label);
+        ui.label(egui::RichText::new(value).monospace().strong().size(17.0));
     });
 }
 
@@ -1292,7 +1388,6 @@ fn dashboard_shortcuts(
                 &[Panel::Volumes, Panel::DiskSpeeds, Panel::Storage][..],
                 "Диски",
             ),
-            (&[Panel::Network][..], "Сеть"),
         ] {
             if let Some(&panel) = group.iter().find(|panel| panels.contains(panel))
                 && ui.button(title).clicked()
@@ -1468,6 +1563,13 @@ fn process_panel(
 
 fn cores_panel(ui: &mut egui::Ui, data: &metrics::Snapshot) {
     ui.heading("Логические процессоры");
+    #[cfg(windows)]
+    hardware_ui::show_sensor_value(
+        ui,
+        "Средняя эффективная частота",
+        "МГц",
+        hardware_ui::effective_cpu_clock(hardware_ui::readings(&data.hardware.sensors)),
+    );
     if data.cores.is_empty() {
         ui.colored_label(theme::MUTED, "Нет данных");
         return;

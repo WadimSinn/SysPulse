@@ -557,27 +557,59 @@ pub fn send_test_notification() -> Result<(), String> {
 }
 
 pub fn show(ui: &mut egui::Ui, manager: &mut AlertManager) {
-    if manager.active.is_empty()
-        && manager.history.is_empty()
-        && manager.notification_error.is_none()
-        && manager.history_error.is_none()
-    {
-        return;
-    }
     let active = manager.has_active();
-    let frame = if active {
-        theme::card(12).stroke(egui::Stroke::new(1.0_f32, theme::GPU))
+    let (summary, color) = if let Some(alert) = manager.active.first() {
+        let elapsed = manager
+            .active_since
+            .get(&alert.key)
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        let others = manager.active.len() - 1;
+        let mut summary = format!("{} · {}", alert.title, alert_message(alert, elapsed));
+        if others > 0 {
+            summary.push_str(&format!(" · ещё {others}"));
+        }
+        (summary, theme::ALERT)
+    } else if manager.notification_error.is_some() || manager.history_error.is_some() {
+        ("Ошибка предупреждений · см. подробности".into(), theme::GPU)
     } else {
-        theme::card(8)
+        ("Активных предупреждений нет".into(), theme::MUTED)
+    };
+    let frame = theme::card(0).inner_margin(egui::Margin::symmetric(7, 2));
+    let frame = if active {
+        frame.stroke(egui::Stroke::new(1.0_f32, theme::ALERT))
+    } else {
+        frame
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::TRANSPARENT))
     };
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let mut open_history = false;
+        let id = ui.make_persistent_id("warning-details");
+        let mut expanded = ui.data_mut(|data| data.get_temp::<bool>(id).unwrap_or(false));
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 22.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 19.0;
+                if ui
+                    .toggle_value(&mut expanded, egui::RichText::new("Подробнее").size(14.0))
+                    .changed()
+                {
+                    ui.data_mut(|data| data.insert_temp(id, expanded));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&summary).color(color).size(14.0))
+                            .truncate(),
+                    )
+                    .on_hover_text(&summary);
+                });
+            },
+        );
+        if !expanded {
+            return;
+        }
         if active {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Предупреждения");
-                open_history = ui.small_button("Подробнее").clicked();
-            });
             ui.horizontal_wrapped(|ui| {
                 let now = Instant::now();
                 if manager.snoozed_until.is_some_and(|until| now < until) {
@@ -609,7 +641,7 @@ pub fn show(ui: &mut egui::Ui, manager: &mut AlertManager) {
                         if alert.acknowledged {
                             theme::MUTED
                         } else {
-                            theme::GPU
+                            theme::ALERT
                         },
                         egui::RichText::new(format!(
                             "{} · {}",
@@ -635,73 +667,114 @@ pub fn show(ui: &mut egui::Ui, manager: &mut AlertManager) {
         if let Some(error) = &manager.history_error {
             ui.colored_label(theme::DISK, error);
         }
-        let history_label = if active {
-            format!("История предупреждений · {}", manager.history.len())
-        } else {
-            format!(
-                "Активных предупреждений нет · История {}",
-                manager.history.len()
-            )
-        };
-        egui::CollapsingHeader::new(history_label)
-            .id_salt("warning-history")
-            .open(open_history.then_some(true))
-            .show(ui, |ui| {
-                let events: Vec<_> = manager
-                    .history
-                    .iter()
-                    .rev()
-                    .take(MAX_VISIBLE_HISTORY)
-                    .cloned()
-                    .collect();
-                if events.is_empty() {
-                    ui.colored_label(theme::MUTED, "История пока пуста");
-                }
-                for event in events {
-                    let status = if let Some(end) = event.resolved_ms {
-                        format!(
-                            "до {} · {} с",
-                            format_utc(end),
-                            end.saturating_sub(event.started_ms) / 1000
-                        )
-                    } else if manager.active_since.contains_key(&event.key) {
-                        "Активно".to_owned()
-                    } else {
-                        "Окончание не записано".to_owned()
-                    };
-                    let details = event.peak_temperature.as_ref().map(|peak| {
-                        format!(
-                            "{} · {} · пик {:.1} °C",
-                            peak.device, peak.sensor, peak.celsius
-                        )
-                    });
-                    ui.colored_label(
-                        theme::MUTED,
-                        format!(
-                            "{} · {} · {}{}",
-                            format_utc(event.started_ms),
-                            event.title,
-                            status,
-                            if event.acknowledged {
-                                " · принято"
-                            } else {
-                                ""
-                            }
-                        ),
+        egui::CollapsingHeader::new(format!(
+            "История предупреждений · {}",
+            manager.history.len()
+        ))
+        .id_salt("warning-history")
+        .default_open(true)
+        .show(ui, |ui| {
+            let events: Vec<_> = manager
+                .history
+                .iter()
+                .rev()
+                .take(MAX_VISIBLE_HISTORY)
+                .cloned()
+                .collect();
+            if events.is_empty() {
+                ui.colored_label(theme::MUTED, "История пока пуста");
+            }
+            for event in events {
+                let status = if let Some(end) = event.resolved_ms {
+                    format!(
+                        "до {} · {} с",
+                        format_utc(end),
+                        end.saturating_sub(event.started_ms) / 1000
                     )
-                    .on_hover_text(&event.message);
-                    if let Some(details) = details {
-                        ui.colored_label(theme::MUTED, details)
-                            .on_hover_text(event.message);
-                    }
+                } else if manager.active_since.contains_key(&event.key) {
+                    "Активно".to_owned()
+                } else {
+                    "Окончание не записано".to_owned()
+                };
+                let details = event.peak_temperature.as_ref().map(|peak| {
+                    format!(
+                        "{} · {} · пик {:.1} °C",
+                        peak.device, peak.sensor, peak.celsius
+                    )
+                });
+                ui.colored_label(
+                    theme::MUTED,
+                    format!(
+                        "{} · {} · {}{}",
+                        format_utc(event.started_ms),
+                        event.title,
+                        status,
+                        if event.acknowledged {
+                            " · принято"
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+                .on_hover_text(&event.message);
+                if let Some(details) = details {
+                    ui.colored_label(theme::MUTED, details)
+                        .on_hover_text(event.message);
                 }
-            });
+            }
+        });
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warning_does_not_move_the_content_below_its_summary() {
+        let ctx = egui::Context::default();
+        let mut manager = AlertManager::without_history();
+        let mut following_positions = Vec::new();
+        for active in [false, true, false] {
+            manager.active.clear();
+            if active {
+                manager.active.push(Alert {
+                    key: "cpu".into(),
+                    title: "Высокая загрузка CPU".into(),
+                    message: "87.1% · порог 85%".into(),
+                    acknowledged: false,
+                    temperature: None,
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(440.0, 360.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let top = ui.next_widget_position().y;
+                            show(ui, &mut manager);
+                            following_positions.push(ui.next_widget_position().y - top);
+                        });
+                    });
+                },
+            );
+        }
+        assert!(
+            following_positions.iter().all(|height| *height <= 34.0),
+            "warning row consumed {following_positions:?} points"
+        );
+        assert!(
+            following_positions
+                .windows(2)
+                .all(|pair| pair[0] == pair[1])
+        );
+    }
 
     fn temperatures(celsius: f32) -> Vec<(String, Temperature)> {
         vec![(

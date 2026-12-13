@@ -20,7 +20,7 @@ pub fn show_gpu(ui: &mut egui::Ui, data: &Hardware, processes: &[Process], revea
     });
 }
 
-pub fn show_sensors(
+pub fn show_sensor_source(
     ui: &mut egui::Ui,
     data: &Hardware,
     start_error: &mut Option<String>,
@@ -36,56 +36,32 @@ pub fn show_sensors(
         }
     }
 
-    theme::card(12).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Датчики");
-            match &data.sensors {
-                Sensors::Offline if start_pending.is_some() => {
-                    ui.colored_label(theme::MUTED, "Подключение…");
-                }
-                Sensors::Offline => {
-                    ui.colored_label(theme::MUTED, "Источник не подключён");
-                    if ui.button("Запустить LocalSensors").clicked() {
-                        match start_local_sensors() {
-                            Ok(()) => {
-                                *start_pending = Some(Instant::now());
-                                *start_error = None;
-                            }
-                            Err(error) => *start_error = Some(error),
-                        }
+    ui.horizontal_wrapped(|ui| match &data.sensors {
+        Sensors::Offline if start_pending.is_some() => {
+            ui.colored_label(theme::MUTED, "Подключение…");
+        }
+        Sensors::Offline => {
+            ui.colored_label(theme::MUTED, "Источник не подключён");
+            if ui.button("Запустить LocalSensors").clicked() {
+                match start_local_sensors() {
+                    Ok(()) => {
+                        *start_pending = Some(Instant::now());
+                        *start_error = None;
                     }
-                }
-                Sensors::InvalidResponse => {
-                    ui.colored_label(theme::GPU, "Некорректный ответ источника");
-                }
-                Sensors::Online(_) => {
-                    ui.colored_label(theme::RAM, "Источник подключён");
+                    Err(error) => *start_error = Some(error),
                 }
             }
-        });
-        if let Some(error) = start_error {
-            ui.colored_label(theme::DISK, error.as_str());
         }
-        {
-            let summary = sensor_summary(readings(&data.sensors));
-            ui.horizontal_wrapped(|ui| {
-                for (title, unit, reading) in [
-                    ("Диск", "°C", summary[2]),
-                    ("Вентилятор", "об/мин", summary[3]),
-                ] {
-                    let text = reading.map_or_else(
-                        || format!("{title} —"),
-                        |(_, value)| format!("{title} {value:.0} {unit}"),
-                    );
-                    let response = ui.colored_label(theme::MUTED, text);
-                    if let Some((sensor, _)) = reading {
-                        response.on_hover_text(format!("{} · {}", sensor.device, sensor.name));
-                    }
-                }
-            });
+        Sensors::InvalidResponse => {
+            ui.colored_label(theme::GPU, "Некорректный ответ источника");
+        }
+        Sensors::Online(_) => {
+            ui.colored_label(theme::RAM, "Источник подключён");
         }
     });
+    if let Some(error) = start_error {
+        ui.colored_label(theme::DISK, error.as_str());
+    }
 }
 
 pub(crate) type MetricReading<'a> = Option<(&'a Reading, f32)>;
@@ -94,6 +70,87 @@ pub(crate) fn readings(sensors: &Sensors) -> &[Reading] {
     match sensors {
         Sensors::Online(readings) => readings,
         _ => &[],
+    }
+}
+
+pub(crate) fn effective_cpu_clock(readings: &[Reading]) -> MetricReading<'_> {
+    let mut matches = readings.iter().filter(|reading| {
+        reading.kind == "Частота"
+            && matches!(reading.id.split('/').nth(1), Some("amdcpu" | "intelcpu"))
+            && reading.name == "Cores (Average Effective)"
+    });
+    let reading = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let value = sensor_number(&reading.value, "MHz")?;
+    (value > 0.0).then_some((reading, value))
+}
+
+pub(crate) fn sensor_number(value: &str, unit: &str) -> Option<f32> {
+    let value = value.trim().strip_suffix(unit)?.trim().replace(',', ".");
+    let number: f32 = value.parse().ok()?;
+    (number.is_finite() && number >= 0.0).then_some(number)
+}
+
+pub(crate) fn gpu_extra_readings<'a>(data: &'a Hardware, gpu_name: &str) -> [MetricReading<'a>; 3] {
+    if data
+        .gpus
+        .iter()
+        .filter(|gpu| gpu.name.eq_ignore_ascii_case(gpu_name))
+        .count()
+        != 1
+    {
+        return [None; 3];
+    }
+    let selected = || {
+        readings(&data.sensors).iter().filter(|reading| {
+            reading.id.starts_with("/gpu-") && reading.device.eq_ignore_ascii_case(gpu_name)
+        })
+    };
+    let Some(first) = selected().next() else {
+        return [None; 3];
+    };
+    if selected().any(|reading| {
+        !reading
+            .id
+            .split('/')
+            .take(3)
+            .eq(first.id.split('/').take(3))
+    }) {
+        return [None; 3];
+    }
+    let pick = |kind, names: &[&str]| {
+        names.iter().find_map(|name| {
+            selected().find_map(|reading| {
+                if reading.kind != kind || reading.name != *name {
+                    return None;
+                }
+                let value = if kind == "Температура" {
+                    crate::sensors::temperature_celsius(&reading.value)?
+                } else {
+                    sensor_number(&reading.value, "MHz")?
+                };
+                Some((reading, value))
+            })
+        })
+    };
+    [
+        pick("Частота", &["GPU Core"]),
+        pick("Температура", &["GPU Memory Junction", "GPU Memory"]),
+        pick("Температура", &["GPU Hot Spot"]),
+    ]
+}
+
+pub(crate) fn show_sensor_value(
+    ui: &mut egui::Ui,
+    label: &str,
+    unit: &str,
+    reading: MetricReading<'_>,
+) {
+    if let Some((sensor, value)) = reading {
+        ui.colored_label(theme::MUTED, format!("{label} {value:.0} {unit}"))
+            .on_hover_text(format!("{} · {}", sensor.device, sensor.name));
     }
 }
 
@@ -248,6 +305,8 @@ fn gpu_card(ui: &mut egui::Ui, data: &Hardware, reveal: bool) {
                         format!("Общая память  {}", memory(gpu.shared)),
                     );
                 });
+                let [_, _, hot_spot] = gpu_extra_readings(data, &gpu.name);
+                show_sensor_value(ui, "GPU Hot Spot", "°C", hot_spot);
             }
         });
 }
@@ -383,6 +442,54 @@ pub fn print_sample(data: &Hardware) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_details_keep_memory_temperature_separate_and_reject_ambiguous_names() {
+        let sensor = |id: &str, name: &str, kind: &'static str, value: &str| Reading {
+            id: id.into(),
+            device: "GPU A".into(),
+            name: name.into(),
+            kind,
+            value: value.into(),
+            storage: false,
+            storage_key: None,
+        };
+        let mut data = Hardware {
+            gpus: vec![crate::hardware::Gpu {
+                name: "GPU A".into(),
+                ..Default::default()
+            }],
+            sensors: Sensors::Online(vec![
+                sensor("/gpu-nvidia/0/clock/0", "GPU Core", "Частота", "2450 MHz"),
+                sensor(
+                    "/gpu-nvidia/0/temperature/0",
+                    "GPU Core",
+                    "Температура",
+                    "43 °C",
+                ),
+                sensor(
+                    "/gpu-nvidia/0/temperature/1",
+                    "GPU Memory Junction",
+                    "Температура",
+                    "58 °C",
+                ),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            gpu_extra_readings(&data, "GPU A").map(|reading| reading.map(|(_, value)| value)),
+            [Some(2450.0), Some(58.0), None]
+        );
+        data.gpus.push(crate::hardware::Gpu {
+            name: "GPU A".into(),
+            ..Default::default()
+        });
+        assert!(
+            gpu_extra_readings(&data, "GPU A")
+                .iter()
+                .all(Option::is_none)
+        );
+    }
 
     #[test]
     fn summary_keeps_live_device_metrics_and_prefers_cpu_fan() {

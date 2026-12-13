@@ -1,7 +1,7 @@
 use crate::{
     HistoryMetric,
     game_mode::Frames,
-    metrics::{Monitor, Process, SAMPLE_INTERVAL, Snapshot},
+    metrics::{Monitor, Process, SAMPLE_INTERVAL, Snapshot, sum_rates},
     sensors::{Reading, Sensors},
     settings::{Panel, WidgetSection},
     theme,
@@ -1019,16 +1019,6 @@ fn volume_summary_card(ui: &mut egui::Ui, snapshot: &Snapshot) {
             theme::meter(ui, used, theme::DISK);
         }
     });
-}
-
-fn sum_rates(values: impl Iterator<Item = f64>) -> Option<f64> {
-    let mut total = 0.0;
-    let mut any = false;
-    for value in values {
-        total += value;
-        any = true;
-    }
-    any.then_some(total)
 }
 
 fn rate(value: Option<f64>) -> String {
