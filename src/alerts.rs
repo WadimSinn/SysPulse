@@ -556,9 +556,8 @@ pub fn send_test_notification() -> Result<(), String> {
     )
 }
 
-pub fn show(ui: &mut egui::Ui, manager: &mut AlertManager) {
-    let active = manager.has_active();
-    let (summary, color) = if let Some(alert) = manager.active.first() {
+pub(crate) fn summary(manager: &AlertManager) -> (String, egui::Color32) {
+    if let Some(alert) = manager.active.first() {
         let elapsed = manager
             .active_since
             .get(&alert.key)
@@ -573,7 +572,12 @@ pub fn show(ui: &mut egui::Ui, manager: &mut AlertManager) {
         ("Ошибка предупреждений · см. подробности".into(), theme::GPU)
     } else {
         ("Активных предупреждений нет".into(), theme::MUTED)
-    };
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, manager: &mut AlertManager) {
+    let active = manager.has_active();
+    let (summary, color) = summary(manager);
     let frame = theme::card(0).inner_margin(egui::Margin::symmetric(7, 2));
     let frame = if active {
         frame.stroke(egui::Stroke::new(1.0_f32, theme::ALERT))

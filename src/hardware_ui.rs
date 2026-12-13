@@ -284,7 +284,7 @@ fn start_local_sensors() -> Result<(), String> {
 }
 
 fn gpu_card(ui: &mut egui::Ui, data: &Hardware, reveal: bool) {
-    egui::CollapsingHeader::new("Графические процессоры")
+    egui::CollapsingHeader::new(egui::RichText::new("Графические процессоры").heading())
         .default_open(true)
         .open(reveal.then_some(true))
         .show(ui, |ui| {

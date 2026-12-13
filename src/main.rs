@@ -368,6 +368,7 @@ impl eframe::App for Dashboard {
                 self.game_mode.frames(),
                 summary_order,
                 hidden_summary_sections,
+                &self.alerts,
             );
         }
         #[cfg(windows)]
@@ -406,9 +407,16 @@ impl eframe::App for Dashboard {
         let mut settings = self.settings.lock().unwrap();
         #[cfg(windows)]
         let mut alert_manager = self.alerts.lock().unwrap();
+        #[cfg(windows)]
+        let panels: Vec<_> = settings
+            .panel_order
+            .iter()
+            .copied()
+            .filter(|panel| settings.is_visible(*panel) || Some(*panel) == self.widget_panel)
+            .collect();
 
         egui::CentralPanel::default()
-            .frame(theme::canvas(18))
+            .frame(theme::canvas(14))
             .show(ctx, |ui| {
                 for (style, size) in [
                     (egui::TextStyle::Small, 13.0),
@@ -422,9 +430,14 @@ impl eframe::App for Dashboard {
                     }
                 }
                 #[cfg(windows)]
+                let mut scroll_to_overview = false;
+                #[cfg(windows)]
                 {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("SysPulse").strong().size(22.0));
+                        ui.separator();
+                        scroll_to_overview = ui.button("Сводка").clicked();
+                        dashboard_shortcuts(ui, &panels, &mut self.dashboard_jump);
                         ui.separator();
                         panel_actions(ui, &mut self.widget.open, &mut self.settings_open);
                     });
@@ -432,13 +445,14 @@ impl eframe::App for Dashboard {
                 }
                 let scroll = egui::ScrollArea::vertical().id_salt("dashboard");
                 #[cfg(windows)]
-                let scroll = if matches!(
-                    destination,
-                    Some(
-                        widget::Destination::Overview
-                            | widget::Destination::Panel(settings::Panel::Network)
-                    )
-                ) {
+                let scroll = if scroll_to_overview
+                    || matches!(
+                        destination,
+                        Some(
+                            widget::Destination::Overview
+                                | widget::Destination::Panel(settings::Panel::Network)
+                        )
+                    ) {
                     scroll.vertical_scroll_offset(0.0)
                 } else {
                     scroll
@@ -476,14 +490,6 @@ impl eframe::App for Dashboard {
                     let data = &monitor.snapshot;
                     #[cfg(windows)]
                     {
-                        let panels: Vec<_> = settings
-                            .panel_order
-                            .iter()
-                            .copied()
-                            .filter(|panel| {
-                                settings.is_visible(*panel) || Some(*panel) == self.widget_panel
-                            })
-                            .collect();
                         let mut panel_ui = DashboardUiState {
                             jump_panel,
                             visible_panels: &panels,
@@ -496,9 +502,6 @@ impl eframe::App for Dashboard {
                             history_minutes: &mut self.history_minutes,
                             history_export_status: &mut self.history_export_status,
                         };
-                        if !panels.contains(&settings::Panel::History) {
-                            dashboard_shortcuts(ui, &panels, &mut self.dashboard_jump);
-                        }
                         let disk_group = [
                             settings::Panel::Volumes,
                             settings::Panel::DiskSpeeds,
@@ -512,7 +515,6 @@ impl eframe::App for Dashboard {
                             }
                             if panel == settings::Panel::History {
                                 show_dashboard_panel(panel, ui, &monitor, now, &mut panel_ui);
-                                dashboard_shortcuts(ui, &panels, &mut self.dashboard_jump);
                             } else if disk_group.contains(&panel) {
                                 let target = panel_ui
                                     .jump_panel
@@ -735,7 +737,7 @@ fn show_history_panel(
     theme::card(10).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.heading("График");
+            ui.heading("История нагрузки");
             for (metric, label) in [
                 (HistoryMetric::Cpu, "CPU"),
                 (HistoryMetric::Ram, "RAM"),
@@ -744,8 +746,7 @@ fn show_history_panel(
             ] {
                 ui.selectable_value(selected, metric, label);
             }
-        });
-        ui.horizontal_wrapped(|ui| {
+            ui.separator();
             ui.colored_label(theme::MUTED, "Период");
             ui.selectable_value(history_minutes, 1.0, "1 мин");
             ui.selectable_value(history_minutes, 5.0, "5 мин");
@@ -808,7 +809,8 @@ fn show_history_panel(
         let seconds_axis = *history_minutes == 1.0;
         let range = if seconds_axis { 60.0 } else { *history_minutes };
         let mut plot = Plot::new("system_history")
-            .height(164.0)
+            .height(148.0)
+            .show_grid([false, true])
             .include_x(-range)
             .include_x(0.0)
             .x_axis_label(if seconds_axis {
@@ -1221,9 +1223,16 @@ fn show_load_overview(ui: &mut egui::Ui, data: &metrics::Snapshot) {
         ("Оперативная память", data.memory_percent(), theme::RAM),
         ("Видеокарта", gpu, theme::GPU),
     ];
-    theme::card_row(ui, tiles.len(), theme::card(12), |index, ui| {
-        let (title, load, accent) = tiles[index];
-        ui.add(egui::Label::new(egui::RichText::new(title).color(accent).strong()).wrap());
+    theme::card_row(ui, tiles.len(), theme::card(10), |index, ui| {
+        let (mut title, load, accent) = tiles[index];
+        if index == 1 && ui.available_width() < 180.0 {
+            title = "Память";
+        }
+        ui.add(
+            egui::Label::new(egui::RichText::new(title).color(accent).strong())
+                .halign(egui::Align::Min)
+                .wrap(),
+        );
         ui.label(
             egui::RichText::new(percent(load))
                 .monospace()
@@ -1293,7 +1302,7 @@ fn show_activity_overview(
     theme::card_row(
         ui,
         if show_network { 3 } else { 2 },
-        theme::card(12),
+        theme::card(10),
         |index, ui| match index {
             0 => {
                 ui.strong("Охлаждение");
@@ -1342,16 +1351,18 @@ fn show_activity_overview(
             }
             _ => {
                 ui.strong("Сеть");
-                overview_metric(
+                network_overview_rate(
                     ui,
                     "Приём",
+                    "Вх.",
                     rate(sum_rates(
                         network.iter().filter_map(|adapter| adapter.received),
                     )),
                 );
-                overview_metric(
+                network_overview_rate(
                     ui,
                     "Отправка",
+                    "Исх.",
                     rate(sum_rates(
                         network.iter().filter_map(|adapter| adapter.transmitted),
                     )),
@@ -1368,10 +1379,26 @@ fn show_activity_overview(
 
 #[cfg(windows)]
 fn overview_metric(ui: &mut egui::Ui, label: &str, value: String) {
-    ui.horizontal_wrapped(|ui| {
-        ui.colored_label(theme::MUTED, label);
-        ui.label(egui::RichText::new(value).monospace().strong().size(17.0));
-    });
+    theme::value_row(
+        ui,
+        |ui| {
+            ui.colored_label(theme::MUTED, label);
+        },
+        &value,
+    );
+}
+
+#[cfg(windows)]
+fn network_overview_rate(ui: &mut egui::Ui, label: &str, arrow: &str, value: String) {
+    let narrow = ui.available_width() < 176.0;
+    theme::value_row(
+        ui,
+        |ui| {
+            ui.colored_label(theme::MUTED, if narrow { arrow } else { label })
+                .on_hover_text(label);
+        },
+        &value,
+    );
 }
 
 #[cfg(windows)]
@@ -1381,22 +1408,22 @@ fn dashboard_shortcuts(
     jump: &mut Option<settings::Panel>,
 ) {
     use settings::Panel;
-    ui.horizontal_wrapped(|ui| {
-        for (group, title) in [
-            (&[Panel::Processes, Panel::Cores][..], "Процессы"),
-            (
-                &[Panel::Volumes, Panel::DiskSpeeds, Panel::Storage][..],
-                "Диски",
-            ),
-        ] {
-            if let Some(&panel) = group.iter().find(|panel| panels.contains(panel))
-                && ui.button(title).clicked()
-            {
-                *jump = Some(panel);
-                ui.ctx().request_repaint();
-            }
+    for (group, title) in [
+        (&[Panel::History][..], "График"),
+        (&[Panel::Processes, Panel::Cores][..], "Процессы"),
+        (&[Panel::Gpu][..], "GPU"),
+        (
+            &[Panel::Volumes, Panel::DiskSpeeds, Panel::Storage][..],
+            "Диски",
+        ),
+    ] {
+        if let Some(&panel) = group.iter().find(|panel| panels.contains(panel))
+            && ui.button(title).clicked()
+        {
+            *jump = Some(panel);
+            ui.ctx().request_repaint();
         }
-    });
+    }
 }
 
 #[cfg(windows)]

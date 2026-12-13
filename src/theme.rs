@@ -79,6 +79,17 @@ pub fn card_row(
     });
 }
 
+#[cfg(windows)]
+pub fn value_row(ui: &mut egui::Ui, label: impl FnOnce(&mut egui::Ui), value: &str) {
+    ui.horizontal(|ui| {
+        label(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(value).monospace().strong()).truncate())
+                .on_hover_text(value);
+        });
+    });
+}
+
 pub fn meter(ui: &mut egui::Ui, load: Option<f32>, accent: Color32) {
     if let Some(load) = load {
         ui.add(

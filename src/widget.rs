@@ -347,7 +347,9 @@ impl Widget {
         frames: Option<Arc<Mutex<Frames>>>,
         summary_order: Vec<WidgetSection>,
         hidden_summary_sections: Vec<WidgetSection>,
+        alerts: &Arc<Mutex<crate::alerts::AlertManager>>,
     ) {
+        let alerts = Arc::clone(alerts);
         let closed = Arc::clone(&self.closed);
         let return_to_screen = Arc::clone(&self.return_to_screen);
         let layout_mode = Arc::clone(&self.layout_mode);
@@ -442,16 +444,20 @@ impl Widget {
                                     .is_active()
                                     .then(|| (frames.fps(), frames.last_frame_age()))
                             });
-                            let dense_metrics = compact_mode && prefs.process_name.is_some();
-                            for metric in &prefs.metrics {
+                            let (warning, color) = crate::alerts::summary(&alerts.lock().unwrap());
+                            ui.scope(|ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                Destination::Overview
+                                    .link(ui, egui::RichText::new(warning).color(color).size(12.0));
+                            });
+                            theme::card_row(ui, 2, theme::card(8), |index, ui| {
                                 metric_card(
                                     ui,
-                                    metric,
+                                    &prefs.metrics[index],
                                     &monitor.snapshot,
                                     frame_info,
-                                    dense_metrics,
                                 );
-                            }
+                            });
                             if let Some(name) = &prefs.process_name {
                                 pinned_process_card(ui, &monitor.snapshot, name);
                             }
@@ -582,130 +588,140 @@ fn metric_card(
     metric: &Metric,
     data: &Snapshot,
     frame_info: Option<(Option<f64>, Option<Duration>)>,
-    dense: bool,
 ) {
     let accent = accent(metric);
     let sensors = &data.hardware.sensors;
     let sensors_checked_at = data.hardware.sensors_checked_at;
     let (fps, last_frame_age) = frame_info.unwrap_or_default();
     let frames_active = frame_info.is_some();
-    theme::card(9).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.set_min_height(if dense { 78.0 } else { 87.0 });
-        let readings = match sensors {
-            Sensors::Online(readings) => readings.as_slice(),
-            Sensors::Offline | Sensors::InvalidResponse => &[],
-        };
-        let sensor_reading = match metric {
-            Metric::Sensor(id) => readings.iter().find(|reading| reading.id == *id),
-            _ => None,
-        };
-        let percent = match metric {
-            Metric::Cpu => data.cpu,
-            Metric::Ram => data.memory_percent(),
-            Metric::Gpu => data
-                .hardware
-                .gpus
-                .iter()
-                .filter_map(|gpu| gpu.utilization)
-                .reduce(f32::max),
-            _ => None,
-        };
-        let hottest = matches!(metric, Metric::Temperature)
-            .then(|| hottest_sensor(sensors))
-            .flatten();
-        let text = match metric {
-            Metric::Temperature => hottest.map(|(_, value)| format!("{value:.0} °C")),
-            Metric::Fps => fps.map(|value| format!("{value:.1} FPS")),
-            Metric::Sensor(_) => sensor_reading.map(|reading| reading.value.clone()),
-            _ => percent.map(|value| format!("{value:.1}%")),
-        };
-        let details = match metric {
-            Metric::Cpu => format!("{} логических процессоров", data.logical_cpus),
-            Metric::Ram => format!(
-                "{} из {} · доступно {}",
-                bytes(data.used_memory()),
-                bytes(data.total_memory),
-                bytes(data.available_memory)
-            ),
-            Metric::Gpu => "Максимальная загрузка движка среди адаптеров".into(),
-            Metric::Temperature => hottest.map_or_else(
-                || {
-                    format!(
-                        "{} · {}",
-                        sensor_state_message(sensors, None),
-                        elapsed_label(sensors_checked_at)
-                    )
-                },
-                |(reading, _)| {
-                    format!(
-                        "{} · {} · {}",
-                        reading.device,
-                        reading.name,
-                        elapsed_label(sensors_checked_at)
-                    )
-                },
-            ),
-            Metric::Fps => match (fps, frames_active, last_frame_age) {
-                (Some(_), true, Some(age)) => {
-                    format!("Захват активен · кадр {}", duration_label(age))
-                }
-                (Some(_), true, None) => "Захват активен".into(),
-                (_, false, _) => "Захват FPS не активен".into(),
-                (None, true, Some(age)) => {
-                    format!("Кадры не обновлялись · {}", duration_label(age))
-                }
-                (None, true, None) => "Захват активен · ожидание первого кадра".into(),
+    let readings = match sensors {
+        Sensors::Online(readings) => readings.as_slice(),
+        Sensors::Offline | Sensors::InvalidResponse => &[],
+    };
+    let sensor_reading = match metric {
+        Metric::Sensor(id) => readings.iter().find(|reading| reading.id == *id),
+        _ => None,
+    };
+    let percent = match metric {
+        Metric::Cpu => data.cpu,
+        Metric::Ram => data.memory_percent(),
+        Metric::Gpu => data
+            .hardware
+            .gpus
+            .iter()
+            .filter_map(|gpu| gpu.utilization)
+            .reduce(f32::max),
+        _ => None,
+    };
+    let hottest = matches!(metric, Metric::Temperature)
+        .then(|| hottest_sensor(sensors))
+        .flatten();
+    let text = match metric {
+        Metric::Temperature => hottest.map(|(_, value)| format!("{value:.0} °C")),
+        Metric::Fps => fps.map(|value| format!("{value:.1} FPS")),
+        Metric::Sensor(_) => sensor_reading.map(|reading| reading.value.clone()),
+        _ => percent.map(|value| format!("{value:.1}%")),
+    };
+    let details = match metric {
+        Metric::Cpu => format!("{} лог. CPU", data.logical_cpus),
+        Metric::Ram => format!(
+            "{} из {} · доступно {}",
+            bytes(data.used_memory()),
+            bytes(data.total_memory),
+            bytes(data.available_memory)
+        ),
+        Metric::Gpu => "Максимальная загрузка движка среди адаптеров".into(),
+        Metric::Temperature => hottest.map_or_else(
+            || {
+                format!(
+                    "{} · {}",
+                    sensor_state_message(sensors, None),
+                    elapsed_label(sensors_checked_at)
+                )
             },
-            Metric::Sensor(id) => sensor_reading.map_or_else(
-                || {
-                    format!(
-                        "{} · {}",
-                        sensor_state_message(sensors, Some(id)),
-                        elapsed_label(sensors_checked_at)
-                    )
-                },
-                |reading| {
-                    format!(
-                        "{} · {} · {}",
-                        reading.device,
-                        reading.kind,
-                        elapsed_label(sensors_checked_at)
-                    )
-                },
-            ),
-        };
-        let label = metric.label(readings);
-        let title = egui::RichText::new(&label)
-            .color(accent)
-            .strong()
-            .size(13.0);
-        let destination = match metric {
-            Metric::Cpu => Some(Destination::History(HistoryMetric::Cpu)),
-            Metric::Ram => Some(Destination::History(HistoryMetric::Ram)),
-            Metric::Gpu => Some(Destination::Panel(Panel::Gpu)),
-            Metric::Temperature | Metric::Sensor(_) => Some(Destination::Overview),
-            Metric::Fps => None,
-        };
-        if let Some(destination) = destination {
-            ui.scope(|ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                destination.link(ui, title);
-            });
-        } else {
-            ui.add(egui::Label::new(title).truncate())
-                .on_hover_text(label);
-        }
-        ui.label(
-            egui::RichText::new(text.unwrap_or_else(|| "—".into()))
+            |(reading, _)| {
+                format!(
+                    "{} · {} · {}",
+                    reading.device,
+                    reading.name,
+                    elapsed_label(sensors_checked_at)
+                )
+            },
+        ),
+        Metric::Fps => match (fps, frames_active, last_frame_age) {
+            (Some(_), true, Some(age)) => {
+                format!("Захват активен · кадр {}", duration_label(age))
+            }
+            (Some(_), true, None) => "Захват активен".into(),
+            (_, false, _) => "Захват FPS не активен".into(),
+            (None, true, Some(age)) => {
+                format!("Кадры не обновлялись · {}", duration_label(age))
+            }
+            (None, true, None) => "Захват активен · ожидание первого кадра".into(),
+        },
+        Metric::Sensor(id) => sensor_reading.map_or_else(
+            || {
+                format!(
+                    "{} · {}",
+                    sensor_state_message(sensors, Some(id)),
+                    elapsed_label(sensors_checked_at)
+                )
+            },
+            |reading| {
+                format!(
+                    "{} · {} · {}",
+                    reading.device,
+                    reading.kind,
+                    elapsed_label(sensors_checked_at)
+                )
+            },
+        ),
+    };
+    let label = metric.label(readings);
+    let title = egui::RichText::new(&label)
+        .color(accent)
+        .strong()
+        .size(13.0);
+    let destination = match metric {
+        Metric::Cpu => Some(Destination::History(HistoryMetric::Cpu)),
+        Metric::Ram => Some(Destination::History(HistoryMetric::Ram)),
+        Metric::Gpu => Some(Destination::Panel(Panel::Gpu)),
+        Metric::Temperature | Metric::Sensor(_) => Some(Destination::Overview),
+        Metric::Fps => None,
+    };
+    if let Some(destination) = destination {
+        ui.scope(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            destination.link(ui, title);
+        });
+    } else {
+        ui.add(egui::Label::new(title).truncate())
+            .on_hover_text(label);
+    }
+    let value = text.unwrap_or_else(|| "—".into());
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(&value)
                 .color(accent)
                 .monospace()
                 .strong()
-                .size(25.0),
+                .size(22.0),
+        )
+        .truncate(),
+    )
+    .on_hover_text(&value);
+    if matches!(metric, Metric::Ram) {
+        let short = format!(
+            "{:.1}/{:.1} ГиБ",
+            data.used_memory() as f64 / 1_073_741_824.0,
+            data.total_memory as f64 / 1_073_741_824.0
         );
+        ui.add(egui::Label::new(egui::RichText::new(short).color(theme::MUTED)).truncate())
+            .on_hover_text(details);
+    } else {
         detail_line(ui, details);
-        theme::meter(ui, percent, accent);
-    });
+    }
+    theme::meter(ui, percent, accent);
 }
 
 fn hottest_sensor(sensors: &Sensors) -> Option<(&crate::sensors::Reading, f32)> {
@@ -817,7 +833,7 @@ fn show_activity(
     theme::card(8).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            egui::RichText::new("Активность")
+            egui::RichText::new("Сводка")
                 .color(theme::MUTED)
                 .strong()
                 .size(14.0),
@@ -1042,16 +1058,16 @@ fn status_row(
     details: String,
     accent: egui::Color32,
 ) {
-    ui.horizontal(|ui| {
-        destination.link(
-            ui,
-            egui::RichText::new(title).color(accent).strong().size(12.0),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(&value).monospace().strong()).truncate())
-                .on_hover_text(&value);
-        });
-    });
+    theme::value_row(
+        ui,
+        |ui| {
+            destination.link(
+                ui,
+                egui::RichText::new(title).color(accent).strong().size(12.0),
+            )
+        },
+        &value,
+    );
     if !details.is_empty() {
         detail_line(ui, details);
     }

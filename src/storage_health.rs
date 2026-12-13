@@ -186,32 +186,46 @@ impl StorageHealth {
                 let (number, (disk, activity)) = row[index];
                 ui.push_id(number, |ui| {
                     let model = disk.and_then(|disk| disk["Name"].as_str());
-                    ui.heading(format!("Диск {number}"));
+                    let mounts: Vec<_> = snapshot
+                        .volumes
+                        .iter()
+                        .filter(|volume| belongs_to_disk(&volume.mount, disk, activity))
+                        .collect();
+                    let title = if mounts.is_empty() || !visible.contains(&Panel::Volumes) {
+                        format!("Диск {number}")
+                    } else {
+                        let letters = mounts
+                            .iter()
+                            .map(|volume| volume.mount.trim_end_matches(['\\', '/']))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        format!("{letters} · Диск {number}")
+                    };
+                    ui.heading(title);
                     if let Some(model) = model {
                         ui.label(egui::RichText::new(model).color(theme::MUTED));
                     }
                     if visible.contains(&Panel::Volumes) {
-                        let mut volumes = snapshot
-                            .volumes
-                            .iter()
-                            .filter(|volume| belongs_to_disk(&volume.mount, disk, activity))
-                            .peekable();
-                        if volumes.peek().is_none() {
+                        if mounts.is_empty() {
                             ui.colored_label(theme::MUTED, "Тома не определены");
                         }
-                        for volume in volumes {
+                        for volume in mounts {
                             show_volume(ui, volume);
                         }
                     }
                     if visible.contains(&Panel::DiskSpeeds) {
-                        ui.label(format!(
-                            "Чтение {}",
-                            crate::rate(activity.and_then(|item| item.read))
-                        ));
-                        ui.label(format!(
-                            "Запись {}",
-                            crate::rate(activity.and_then(|item| item.write))
-                        ));
+                        for (label, speed) in [
+                            ("Чтение", activity.and_then(|item| item.read)),
+                            ("Запись", activity.and_then(|item| item.write)),
+                        ] {
+                            theme::value_row(
+                                ui,
+                                |ui| {
+                                    ui.colored_label(theme::MUTED, label);
+                                },
+                                &crate::rate(speed),
+                            );
+                        }
                     }
                     if show_health {
                         let unknown = Value::Null;
