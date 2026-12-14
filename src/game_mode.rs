@@ -1,7 +1,7 @@
 use crate::theme;
 use eframe::egui;
 use egui_plot::{Line, Plot};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -12,7 +12,7 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 
 const HISTORY: f64 = 10.0;
@@ -38,12 +38,6 @@ enum Readiness {
 }
 
 impl GameMode {
-    pub fn frames(&self) -> Option<Arc<Mutex<Frames>>> {
-        self.capture
-            .as_ref()
-            .map(|capture| Arc::clone(&capture.frames))
-    }
-
     pub fn show(&mut self, ui: &mut egui::Ui) {
         if let Some(capture) = self.capture.as_mut()
             && let Ok(Some(exit)) = capture.child.try_wait()
@@ -67,6 +61,7 @@ impl GameMode {
             let active = self.capture.is_some();
             if matches!(self.readiness, Readiness::Unknown) {
                 self.check_readiness();
+                self.reload_processes();
             }
             self.show_readiness(ui, active);
             ui.horizontal_wrapped(|ui| {
@@ -182,7 +177,7 @@ impl GameMode {
     }
 
     fn reload_processes(&mut self) {
-        let visible_pids = match visible_window_process_ids() {
+        let windows = match visible_window_titles() {
             Ok(pids) => pids,
             Err(error) => {
                 self.status = Some(format!("Не удалось получить список окон: {error}"));
@@ -201,10 +196,8 @@ impl GameMode {
             .filter_map(|process| {
                 let name = process.name().to_string_lossy();
                 let pid = process.pid().as_u32();
-                (pid != std::process::id()
-                    && visible_pids.contains(&pid)
-                    && name.to_ascii_lowercase().ends_with(".exe"))
-                .then(|| (pid, name.into_owned()))
+                let title = windows.get(&pid)?;
+                (pid != std::process::id()).then(|| (pid, format!("{title} · {name}")))
             })
             .collect();
         self.processes
@@ -220,31 +213,43 @@ impl GameMode {
 }
 
 unsafe extern "system" fn collect_window_process(hwnd: HWND, data: LPARAM) -> i32 {
-    if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
+    }
+    let mut buffer = [0_u16; 256];
+    let length = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if length <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&buffer[..length as usize]);
+    let title = title.trim();
+    if title.is_empty() {
         return 1;
     }
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid != 0 {
-            (&mut *(data as *mut HashSet<u32>)).insert(pid);
+            (&mut *(data as *mut BTreeMap<u32, String>))
+                .entry(pid)
+                .or_insert_with(|| title.to_owned());
         }
     }
     1
 }
 
-fn visible_window_process_ids() -> Result<HashSet<u32>, String> {
-    let mut pids = HashSet::new();
+fn visible_window_titles() -> Result<BTreeMap<u32, String>, String> {
+    let mut windows = BTreeMap::new();
     let result = unsafe {
         EnumWindows(
             Some(collect_window_process),
-            &mut pids as *mut HashSet<u32> as LPARAM,
+            &mut windows as *mut BTreeMap<u32, String> as LPARAM,
         )
     };
     if result == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    Ok(pids)
+    Ok(windows)
 }
 
 struct Capture {
@@ -256,7 +261,7 @@ struct Capture {
 }
 
 #[derive(Default)]
-pub struct Frames {
+struct Frames {
     latest: Option<Instant>,
     streams: BTreeMap<String, VecDeque<Frame>>,
     error: Option<String>,
@@ -443,17 +448,6 @@ fn finish_capture(exe: &std::path::Path, session: &str, child: &mut Child) {
 }
 
 impl Frames {
-    pub fn is_active(&self) -> bool {
-        !self.finished
-    }
-
-    pub fn fps(&self) -> Option<f64> {
-        self.active_stream().map(|(fps, _, _)| fps)
-    }
-    pub fn last_frame_age(&self) -> Option<Duration> {
-        self.latest.map(|latest| latest.elapsed())
-    }
-
     fn record(&mut self, chain: &str, frame: Frame) {
         self.latest = Some(Instant::now());
         self.streams.retain(|_, stream| {

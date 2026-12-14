@@ -87,6 +87,12 @@ impl Default for AlertManager {
 }
 
 impl AlertManager {
+    pub(crate) fn has_active_prefix(&self, prefix: &str) -> bool {
+        self.active
+            .iter()
+            .any(|alert| alert.key.starts_with(prefix))
+    }
+
     pub fn has_active(&self) -> bool {
         !self.active.is_empty()
     }

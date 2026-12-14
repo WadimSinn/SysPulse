@@ -355,21 +355,7 @@ impl eframe::App for Dashboard {
         }
         #[cfg(windows)]
         if self.widget.open {
-            let (summary_order, hidden_summary_sections) = {
-                let settings = self.settings.lock().unwrap();
-                (
-                    settings.widget_summary_order.clone(),
-                    settings.hidden_widget_sections.clone(),
-                )
-            };
-            self.widget.show(
-                ctx,
-                &self.monitor,
-                self.game_mode.frames(),
-                summary_order,
-                hidden_summary_sections,
-                &self.alerts,
-            );
+            self.widget.show(ctx, &self.monitor, &self.alerts);
         }
         #[cfg(windows)]
         let destination = widget::Destination::take(ctx);
@@ -606,7 +592,6 @@ impl eframe::App for Dashboard {
                             ui,
                             &mut settings,
                             &mut self.widget,
-                            &monitor.snapshot.hardware.sensors,
                             settings_error,
                             &mut self.startup_enabled,
                         );
@@ -1146,7 +1131,6 @@ fn show_settings_panel(
     ui: &mut egui::Ui,
     settings: &mut settings::Settings,
     widget: &mut widget::Widget,
-    sensors: &sensors::Sensors,
     settings_error: Option<&str>,
     startup: &mut Result<bool, String>,
 ) -> bool {
@@ -1154,36 +1138,7 @@ fn show_settings_panel(
     ui.heading("Общие");
     startup_setting(ui, startup);
     ui.separator();
-    widget.show_settings(ui, sensors);
-    theme::card(12).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.heading("Сводка виджета");
-        ui.label("Снимите отметку, чтобы скрыть блок; стрелками измените порядок.");
-        let order = settings.widget_summary_order.clone();
-        for (index, section) in order.into_iter().enumerate() {
-            ui.horizontal(|ui| {
-                let mut visible = settings.is_widget_section_visible(section);
-                if ui.checkbox(&mut visible, section.label()).changed() {
-                    settings.set_widget_section_visible(section, visible);
-                    changed = true;
-                }
-                if ui.add_enabled(index > 0, egui::Button::new("↑")).clicked() {
-                    settings.move_widget_section(index, -1);
-                    changed = true;
-                }
-                if ui
-                    .add_enabled(
-                        index + 1 < settings.widget_summary_order.len(),
-                        egui::Button::new("↓"),
-                    )
-                    .clicked()
-                {
-                    settings.move_widget_section(index, 1);
-                    changed = true;
-                }
-            });
-        }
-    });
+    widget.show_settings(ui);
     theme::card(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.heading("Мониторинг");

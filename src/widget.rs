@@ -1,9 +1,8 @@
 use crate::{
     HistoryMetric,
-    game_mode::Frames,
-    metrics::{Monitor, Process, SAMPLE_INTERVAL, Snapshot, sum_rates},
-    sensors::{Reading, Sensors},
-    settings::{Panel, WidgetSection},
+    metrics::{Monitor, SAMPLE_INTERVAL, Snapshot, sum_rates},
+    sensors::Sensors,
+    settings::Panel,
     theme,
 };
 use eframe::egui;
@@ -23,12 +22,11 @@ use windows_sys::Win32::{
     },
 };
 
-const MIN_SIZE: [f32; 2] = [270.0, 520.0];
-const COMPACT_MIN_SIZE: [f32; 2] = [270.0, 240.0];
-const COMPACT_HEIGHT: f32 = 280.0;
-const DEFAULT_SIZE: [f32; 2] = [340.0, 740.0];
-const LAYOUT_VERSION: u64 = 1;
-const UNINITIALIZED_LAYOUT: u8 = u8::MAX;
+const MIN_SIZE: [f32; 2] = [245.0, 360.0];
+const DEFAULT_SIZE: [f32; 2] = [285.0, 725.0];
+const LAYOUT_VERSION: u64 = 3;
+const CARD_CONTENT_HEIGHT: f32 = 52.0;
+const UNINITIALIZED_LEVEL: u8 = u8::MAX;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Destination {
@@ -70,68 +68,21 @@ impl Destination {
         }
     }
 }
-const CHOICES: [Metric; 5] = [
-    Metric::Cpu,
-    Metric::Ram,
-    Metric::Gpu,
-    Metric::Temperature,
-    Metric::Fps,
-];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Metric {
-    Cpu,
-    Ram,
-    Gpu,
-    Temperature,
-    Fps,
-    Sensor(String),
-}
-
-impl Metric {
-    fn key(&self) -> String {
-        match self {
-            Self::Cpu => "CPU".into(),
-            Self::Ram => "RAM".into(),
-            Self::Gpu => "GPU".into(),
-            Self::Temperature => "temperature".into(),
-            Self::Fps => "FPS".into(),
-            Self::Sensor(id) => format!("sensor:{id}"),
-        }
-    }
-
-    fn label(&self, readings: &[Reading]) -> String {
-        match self {
-            Self::Temperature => "Макс. температура".into(),
-            Self::Sensor(id) => readings
-                .iter()
-                .find(|reading| reading.id == *id)
-                .map(|reading| reading.name.clone())
-                .unwrap_or_else(|| format!("Нет датчика · {id}")),
-            _ => self.key(),
-        }
-    }
-}
-
 #[derive(Clone, PartialEq)]
 struct Preferences {
-    metrics: [Metric; 2],
     process_name: Option<String>,
     size: [f32; 2],
     position: Option<[i32; 2]>,
     pinned: bool,
-    compact_mode: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            metrics: [Metric::Cpu, Metric::Ram],
             process_name: None,
             size: DEFAULT_SIZE,
             position: None,
             pinned: false,
-            compact_mode: false,
         }
     }
 }
@@ -150,30 +101,20 @@ impl Preferences {
 
     fn from_value(value: &Value) -> Self {
         let mut prefs = Self::default();
-        for (index, selected) in prefs.metrics.iter_mut().enumerate() {
-            let Some(key) = value["metrics"][index].as_str() else {
-                continue;
-            };
-            if let Some(id) = key.strip_prefix("sensor:") {
-                if !id.is_empty() {
-                    *selected = Metric::Sensor(id.into());
+        let version = value["layout_version"].as_u64();
+        if matches!(version, Some(2 | LAYOUT_VERSION)) {
+            for (index, size) in prefs.size.iter_mut().enumerate() {
+                if let Some(value) = value["size"][index].as_f64() {
+                    *size = (value as f32).clamp(MIN_SIZE[index], 4_000.0);
                 }
-            } else if let Some(metric) = CHOICES.iter().find(|metric| key == metric.key()) {
-                *selected = metric.clone();
             }
         }
-        for (index, size) in prefs.size.iter_mut().enumerate() {
-            if let Some(value) = value["size"][index].as_f64() {
-                *size = (value as f32).clamp(MIN_SIZE[index], 4_000.0);
-            }
-        }
-        if value["layout_version"].as_u64() != Some(LAYOUT_VERSION) {
+        if version == Some(2) {
             prefs.size[1] = prefs.size[1].max(DEFAULT_SIZE[1]);
         }
         let coordinate = |index: usize| i32::try_from(value["position"][index].as_i64()?).ok();
         prefs.position = coordinate(0).zip(coordinate(1)).map(|(x, y)| [x, y]);
         prefs.pinned = value["pinned"].as_bool().unwrap_or_default();
-        prefs.compact_mode = value["compact_mode"].as_bool().unwrap_or_default();
         prefs.process_name = value["process_name"]
             .as_str()
             .filter(|name| !name.trim().is_empty())
@@ -187,12 +128,10 @@ impl Preferences {
         };
         let value = json!({
             "layout_version": LAYOUT_VERSION,
-            "metrics": self.metrics.iter().map(Metric::key).collect::<Vec<_>>(),
             "process_name": self.process_name,
             "size": self.size,
             "position": self.position,
             "pinned": self.pinned,
-            "compact_mode": self.compact_mode,
         });
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -231,7 +170,6 @@ pub struct Widget {
     generation: u64,
     closed: Arc<AtomicBool>,
     return_to_screen: Arc<AtomicBool>,
-    layout_mode: Arc<AtomicU8>,
     pinned_mode: Arc<AtomicU8>,
     state: Arc<Mutex<WidgetState>>,
     placement: Option<([f32; 2], Arc<AtomicBool>)>,
@@ -244,8 +182,7 @@ impl Default for Widget {
             generation: 0,
             closed: Arc::default(),
             return_to_screen: Arc::default(),
-            layout_mode: Arc::new(AtomicU8::new(UNINITIALIZED_LAYOUT)),
-            pinned_mode: Arc::new(AtomicU8::new(UNINITIALIZED_LAYOUT)),
+            pinned_mode: Arc::new(AtomicU8::new(UNINITIALIZED_LEVEL)),
             state: Arc::new(Mutex::new(WidgetState {
                 prefs: Preferences::load(),
                 dirty: None,
@@ -279,43 +216,11 @@ impl Widget {
         )));
     }
 
-    pub fn show_settings(&mut self, ui: &mut egui::Ui, sensors: &Sensors) {
+    pub fn show_settings(&mut self, ui: &mut egui::Ui) {
         let mut state = self.state.lock().unwrap();
         let mut prefs = state.prefs.clone();
-        let readings = match sensors {
-            Sensors::Online(readings) => readings.as_slice(),
-            Sensors::Offline | Sensors::InvalidResponse => &[],
-        };
         ui.heading("Виджет");
-        let mut changed = ui
-            .checkbox(&mut prefs.compact_mode, "Компактный режим")
-            .changed();
-        ui.label("Показывает две выбранные карточки без сводки активности.");
-        for (index, selected) in prefs.metrics.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!("Показатель {}", index + 1));
-                egui::ComboBox::from_id_salt(("settings-widget-metric", index))
-                    .selected_text(selected.label(readings))
-                    .show_ui(ui, |ui| {
-                        for metric in CHOICES {
-                            changed |= ui
-                                .selectable_value(selected, metric.clone(), metric.label(readings))
-                                .changed();
-                        }
-                        let summary = crate::hardware_ui::sensor_summary(readings);
-                        for (reading, _) in summary.into_iter().flatten() {
-                            let metric = Metric::Sensor(reading.id.clone());
-                            let label = format!("{} · {}", reading.device, reading.name);
-                            changed |= ui
-                                .selectable_value(selected, metric, label)
-                                .on_hover_text(format!("{} · {}", reading.kind, reading.id))
-                                .changed();
-                        }
-                    });
-            });
-        }
-        changed |= ui.checkbox(&mut prefs.pinned, "Поверх окон").changed();
-        if changed {
+        if ui.checkbox(&mut prefs.pinned, "Поверх окон").changed() {
             state.update(prefs);
             state.save(true);
         }
@@ -344,29 +249,18 @@ impl Widget {
         &mut self,
         ctx: &egui::Context,
         monitor: &Arc<Mutex<Monitor>>,
-        frames: Option<Arc<Mutex<Frames>>>,
-        summary_order: Vec<WidgetSection>,
-        hidden_summary_sections: Vec<WidgetSection>,
         alerts: &Arc<Mutex<crate::alerts::AlertManager>>,
     ) {
         let alerts = Arc::clone(alerts);
         let closed = Arc::clone(&self.closed);
         let return_to_screen = Arc::clone(&self.return_to_screen);
-        let layout_mode = Arc::clone(&self.layout_mode);
         let pinned_mode = Arc::clone(&self.pinned_mode);
         let state = Arc::clone(&self.state);
         let monitor = Arc::clone(monitor);
         let prefs = state.lock().unwrap().prefs.clone();
-        let compact_mode = prefs.compact_mode;
-        let window_size = widget_window_size(prefs.size, compact_mode);
-        let min_size = if compact_mode {
-            COMPACT_MIN_SIZE
-        } else {
-            MIN_SIZE
-        };
         let (size, placed) = self
             .placement
-            .get_or_insert_with(|| (window_size, Arc::default()));
+            .get_or_insert_with(|| (prefs.size, Arc::default()));
         let placed = Arc::clone(placed);
         let viewport = egui::ViewportId::from_hash_of(("syspulse-widget", self.generation));
         let restoring = return_to_screen.load(Ordering::Relaxed);
@@ -376,7 +270,7 @@ impl Widget {
                 .with_title("SysPulse — виджет")
                 .with_icon(theme::pulse_icon())
                 .with_inner_size(*size)
-                .with_min_inner_size(min_size)
+                .with_min_inner_size(MIN_SIZE)
                 .with_maximize_button(false)
                 .with_visible(true)
                 .with_window_level(window_level(prefs.pinned)),
@@ -384,7 +278,7 @@ impl Widget {
                 if ctx.input(|input| input.viewport().close_requested()) {
                     let mut state = state.lock().unwrap();
                     let mut prefs = state.prefs.clone();
-                    read_geometry(ctx, &mut prefs, compact_mode);
+                    read_geometry(ctx, &mut prefs);
                     state.update(prefs);
                     state.save(true);
                     closed.store(true, Ordering::Relaxed);
@@ -394,35 +288,23 @@ impl Widget {
                 }
                 ctx.request_repaint_after(SAMPLE_INTERVAL);
                 let mut prefs = state.lock().unwrap().prefs.clone();
-                let previous_layout = layout_mode.swap(compact_mode as u8, Ordering::Relaxed);
-                let layout_changed = previous_layout != UNINITIALIZED_LAYOUT
-                    && previous_layout != compact_mode as u8;
-                if layout_changed {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                        widget_window_size(prefs.size, compact_mode).into(),
-                    ));
-                }
                 let previous_pinned = pinned_mode.swap(prefs.pinned as u8, Ordering::Relaxed);
-                if previous_pinned != UNINITIALIZED_LAYOUT && previous_pinned != prefs.pinned as u8
-                {
+                if previous_pinned != UNINITIALIZED_LEVEL && previous_pinned != prefs.pinned as u8 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(
                         prefs.pinned,
                     )));
                 }
                 if return_to_screen.swap(false, Ordering::Relaxed) {
                     let scale = ctx.pixels_per_point();
-                    let position =
-                        centered_position(widget_window_size(prefs.size, compact_mode), scale);
+                    let position = centered_position(prefs.size, scale);
                     prefs.position = Some(position);
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
                         position[0] as f32 / scale,
                         position[1] as f32 / scale,
                     )));
                     placed.store(false, Ordering::Relaxed);
-                } else if layout_changed {
-                    placed.store(true, Ordering::Relaxed);
                 } else if placed.swap(true, Ordering::Relaxed) {
-                    read_geometry(ctx, &mut prefs, compact_mode);
+                    read_geometry(ctx, &mut prefs);
                 } else if let Some(position) = prefs
                     .position
                     .filter(|&position| visible_on_monitor(position))
@@ -438,37 +320,12 @@ impl Widget {
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             let monitor = monitor.lock().unwrap();
-                            let frame_info = frames.as_ref().and_then(|frames| {
-                                let frames = frames.lock().unwrap();
-                                frames
-                                    .is_active()
-                                    .then(|| (frames.fps(), frames.last_frame_age()))
-                            });
-                            let (warning, color) = crate::alerts::summary(&alerts.lock().unwrap());
-                            ui.scope(|ui| {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                Destination::Overview
-                                    .link(ui, egui::RichText::new(warning).color(color).size(12.0));
-                            });
-                            theme::card_row(ui, 2, theme::card(8), |index, ui| {
-                                metric_card(
-                                    ui,
-                                    &prefs.metrics[index],
-                                    &monitor.snapshot,
-                                    frame_info,
-                                );
-                            });
-                            if let Some(name) = &prefs.process_name {
-                                pinned_process_card(ui, &monitor.snapshot, name);
-                            }
-                            if !compact_mode {
-                                show_activity(
-                                    ui,
-                                    &monitor,
-                                    &summary_order,
-                                    &hidden_summary_sections,
-                                );
-                            }
+                            show_cards(
+                                ui,
+                                &monitor.snapshot,
+                                prefs.process_name.as_deref(),
+                                &alerts,
+                            );
                             if state.lock().unwrap().save_failed {
                                 ui.colored_label(theme::MUTED, "Настройки виджета не сохранены");
                             }
@@ -526,14 +383,6 @@ fn centered_position(size: [f32; 2], scale: f32) -> [i32; 2] {
     }
 }
 
-fn widget_window_size(saved_size: [f32; 2], compact_mode: bool) -> [f32; 2] {
-    if compact_mode {
-        [saved_size[0], COMPACT_HEIGHT]
-    } else {
-        saved_size
-    }
-}
-
 fn centered_position_in(work_area: RECT, window_size: [i32; 2]) -> [i32; 2] {
     [
         work_area
@@ -545,7 +394,7 @@ fn centered_position_in(work_area: RECT, window_size: [i32; 2]) -> [i32; 2] {
     ]
 }
 
-fn read_geometry(ctx: &egui::Context, prefs: &mut Preferences, compact_mode: bool) {
+fn read_geometry(ctx: &egui::Context, prefs: &mut Preferences) {
     ctx.input(|input| {
         let viewport = input.viewport();
         if viewport.minimized == Some(true) {
@@ -557,9 +406,7 @@ fn read_geometry(ctx: &egui::Context, prefs: &mut Preferences, compact_mode: boo
         }
         if let Some(rect) = viewport.inner_rect {
             prefs.size[0] = rect.width().round();
-            if !compact_mode {
-                prefs.size[1] = rect.height().round();
-            }
+            prefs.size[1] = rect.height().round();
         }
     });
 }
@@ -569,207 +416,6 @@ fn window_level(pinned: bool) -> egui::WindowLevel {
         egui::WindowLevel::AlwaysOnTop
     } else {
         egui::WindowLevel::Normal
-    }
-}
-
-fn accent(metric: &Metric) -> egui::Color32 {
-    match metric {
-        Metric::Cpu => theme::CPU,
-        Metric::Ram => theme::RAM,
-        Metric::Gpu => theme::GPU,
-        Metric::Temperature => theme::TEMP,
-        Metric::Fps => theme::NETWORK,
-        Metric::Sensor(_) => theme::TEMP,
-    }
-}
-
-fn metric_card(
-    ui: &mut egui::Ui,
-    metric: &Metric,
-    data: &Snapshot,
-    frame_info: Option<(Option<f64>, Option<Duration>)>,
-) {
-    let accent = accent(metric);
-    let sensors = &data.hardware.sensors;
-    let sensors_checked_at = data.hardware.sensors_checked_at;
-    let (fps, last_frame_age) = frame_info.unwrap_or_default();
-    let frames_active = frame_info.is_some();
-    let readings = match sensors {
-        Sensors::Online(readings) => readings.as_slice(),
-        Sensors::Offline | Sensors::InvalidResponse => &[],
-    };
-    let sensor_reading = match metric {
-        Metric::Sensor(id) => readings.iter().find(|reading| reading.id == *id),
-        _ => None,
-    };
-    let percent = match metric {
-        Metric::Cpu => data.cpu,
-        Metric::Ram => data.memory_percent(),
-        Metric::Gpu => data
-            .hardware
-            .gpus
-            .iter()
-            .filter_map(|gpu| gpu.utilization)
-            .reduce(f32::max),
-        _ => None,
-    };
-    let hottest = matches!(metric, Metric::Temperature)
-        .then(|| hottest_sensor(sensors))
-        .flatten();
-    let text = match metric {
-        Metric::Temperature => hottest.map(|(_, value)| format!("{value:.0} °C")),
-        Metric::Fps => fps.map(|value| format!("{value:.1} FPS")),
-        Metric::Sensor(_) => sensor_reading.map(|reading| reading.value.clone()),
-        _ => percent.map(|value| format!("{value:.1}%")),
-    };
-    let details = match metric {
-        Metric::Cpu => format!("{} лог. CPU", data.logical_cpus),
-        Metric::Ram => format!(
-            "{} из {} · доступно {}",
-            bytes(data.used_memory()),
-            bytes(data.total_memory),
-            bytes(data.available_memory)
-        ),
-        Metric::Gpu => "Максимальная загрузка движка среди адаптеров".into(),
-        Metric::Temperature => hottest.map_or_else(
-            || {
-                format!(
-                    "{} · {}",
-                    sensor_state_message(sensors, None),
-                    elapsed_label(sensors_checked_at)
-                )
-            },
-            |(reading, _)| {
-                format!(
-                    "{} · {} · {}",
-                    reading.device,
-                    reading.name,
-                    elapsed_label(sensors_checked_at)
-                )
-            },
-        ),
-        Metric::Fps => match (fps, frames_active, last_frame_age) {
-            (Some(_), true, Some(age)) => {
-                format!("Захват активен · кадр {}", duration_label(age))
-            }
-            (Some(_), true, None) => "Захват активен".into(),
-            (_, false, _) => "Захват FPS не активен".into(),
-            (None, true, Some(age)) => {
-                format!("Кадры не обновлялись · {}", duration_label(age))
-            }
-            (None, true, None) => "Захват активен · ожидание первого кадра".into(),
-        },
-        Metric::Sensor(id) => sensor_reading.map_or_else(
-            || {
-                format!(
-                    "{} · {}",
-                    sensor_state_message(sensors, Some(id)),
-                    elapsed_label(sensors_checked_at)
-                )
-            },
-            |reading| {
-                format!(
-                    "{} · {} · {}",
-                    reading.device,
-                    reading.kind,
-                    elapsed_label(sensors_checked_at)
-                )
-            },
-        ),
-    };
-    let label = metric.label(readings);
-    let title = egui::RichText::new(&label)
-        .color(accent)
-        .strong()
-        .size(13.0);
-    let destination = match metric {
-        Metric::Cpu => Some(Destination::History(HistoryMetric::Cpu)),
-        Metric::Ram => Some(Destination::History(HistoryMetric::Ram)),
-        Metric::Gpu => Some(Destination::Panel(Panel::Gpu)),
-        Metric::Temperature | Metric::Sensor(_) => Some(Destination::Overview),
-        Metric::Fps => None,
-    };
-    if let Some(destination) = destination {
-        ui.scope(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            destination.link(ui, title);
-        });
-    } else {
-        ui.add(egui::Label::new(title).truncate())
-            .on_hover_text(label);
-    }
-    let value = text.unwrap_or_else(|| "—".into());
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(&value)
-                .color(accent)
-                .monospace()
-                .strong()
-                .size(22.0),
-        )
-        .truncate(),
-    )
-    .on_hover_text(&value);
-    if matches!(metric, Metric::Ram) {
-        let short = format!(
-            "{:.1}/{:.1} ГиБ",
-            data.used_memory() as f64 / 1_073_741_824.0,
-            data.total_memory as f64 / 1_073_741_824.0
-        );
-        ui.add(egui::Label::new(egui::RichText::new(short).color(theme::MUTED)).truncate())
-            .on_hover_text(details);
-    } else {
-        detail_line(ui, details);
-    }
-    theme::meter(ui, percent, accent);
-}
-
-fn hottest_sensor(sensors: &Sensors) -> Option<(&crate::sensors::Reading, f32)> {
-    let [cpu, gpu, disk, _] =
-        crate::hardware_ui::sensor_summary(crate::hardware_ui::readings(sensors));
-    [cpu, gpu, disk]
-        .into_iter()
-        .flatten()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-}
-
-fn detail_line(ui: &mut egui::Ui, details: String) {
-    ui.add(egui::Label::new(egui::RichText::new(&details).color(theme::MUTED)).truncate())
-        .on_hover_text(details);
-}
-
-fn sensor_state_message(sensors: &Sensors, selected_id: Option<&str>) -> &'static str {
-    match sensors {
-        Sensors::Offline => "LocalSensors не подключён",
-        Sensors::InvalidResponse => "Ошибка ответа LocalSensors",
-        Sensors::Online(readings) => match selected_id {
-            Some(id) if readings.iter().any(|reading| reading.id == id) => "Датчик доступен",
-            Some(_) => "Выбранный датчик отсутствует в ответе",
-            None if crate::sensors::highest_temperature(sensors).is_some() => {
-                "Датчики температуры доступны"
-            }
-            None => "Температура не поступает",
-        },
-    }
-}
-
-fn elapsed_label(checked_at: Option<Instant>) -> String {
-    checked_at.map_or_else(
-        || "проверка ещё не выполнялась".into(),
-        |checked_at| format!("проверено {}", duration_label(checked_at.elapsed())),
-    )
-}
-
-fn duration_label(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    if seconds == 0 {
-        "только что".into()
-    } else if seconds < 60 {
-        format!("{seconds} с назад")
-    } else if seconds < 3_600 {
-        format!("{} мин назад", seconds / 60)
-    } else {
-        format!("{} ч назад", seconds / 3_600)
     }
 }
 
@@ -796,247 +442,6 @@ fn pinned_process_summary(snapshot: &Snapshot, name: &str) -> (usize, Option<f32
         })
 }
 
-fn pinned_process_card(ui: &mut egui::Ui, snapshot: &Snapshot, name: &str) {
-    let (count, cpu, memory) = pinned_process_summary(snapshot, name);
-    let details = if count == 0 {
-        if snapshot.by_memory.is_empty() {
-            "Подготовка измерений…".into()
-        } else {
-            "Процесс сейчас не запущен".into()
-        }
-    } else {
-        format!(
-            "CPU {} · RAM {} · экз. {}",
-            crate::percent(cpu),
-            bytes(memory),
-            count
-        )
-    };
-    theme::card(8).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        Destination::Panel(Panel::Processes).link(ui, egui::RichText::new(name).strong());
-        detail_line(ui, details);
-    });
-}
-
-fn show_activity(
-    ui: &mut egui::Ui,
-    monitor: &Monitor,
-    order: &[WidgetSection],
-    hidden: &[WidgetSection],
-) {
-    let snapshot = &monitor.snapshot;
-    if order.iter().all(|section| hidden.contains(section)) {
-        return;
-    }
-    theme::card(8).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            egui::RichText::new("Сводка")
-                .color(theme::MUTED)
-                .strong()
-                .size(14.0),
-        );
-        for section in order.iter().filter(|section| !hidden.contains(section)) {
-            match section {
-                WidgetSection::Gpu => {
-                    let adapter = snapshot.hardware.gpus.iter().max_by(|a, b| {
-                        a.utilization
-                            .unwrap_or(-1.0)
-                            .total_cmp(&b.utilization.unwrap_or(-1.0))
-                            .then_with(|| a.dedicated.cmp(&b.dedicated))
-                    });
-                    status_row(
-                        ui,
-                        Destination::Panel(Panel::Gpu),
-                        "Видеокарта",
-                        adapter
-                            .and_then(|gpu| gpu.utilization)
-                            .map_or_else(|| "—".into(), |load| format!("{load:.1}%")),
-                        adapter.map_or_else(
-                            || "Нет данных об адаптерах".into(),
-                            |gpu| {
-                                let memory = gpu.dedicated.map_or_else(|| "—".into(), bytes);
-                                format!("Видеопамять {memory} · {}", gpu.name)
-                            },
-                        ),
-                        theme::GPU,
-                    );
-                }
-                WidgetSection::GpuLeader => {
-                    if let Some((pid, size)) = snapshot
-                        .hardware
-                        .gpu_processes
-                        .iter()
-                        .filter_map(|(&pid, usage)| {
-                            usage
-                                .dedicated
-                                .filter(|&size| size > 0)
-                                .map(|size| (pid, size))
-                        })
-                        .max_by_key(|&(_, size)| size)
-                    {
-                        let process =
-                            crate::hardware_ui::gpu_process_name(&snapshot.by_memory, pid);
-                        status_row(
-                            ui,
-                            Destination::Panel(Panel::Gpu),
-                            "Лидер VRAM",
-                            bytes(size),
-                            process,
-                            theme::GPU,
-                        );
-                    }
-                }
-                WidgetSection::Network => status_row(
-                    ui,
-                    Destination::Panel(Panel::Network),
-                    "Сеть",
-                    format!(
-                        "↓ {}  ↑ {}",
-                        rate(sum_rates(
-                            snapshot
-                                .networks
-                                .iter()
-                                .filter_map(|network| network.received)
-                        )),
-                        rate(sum_rates(
-                            snapshot
-                                .networks
-                                .iter()
-                                .filter_map(|network| network.transmitted)
-                        ))
-                    ),
-                    String::new(),
-                    theme::NETWORK,
-                ),
-                WidgetSection::Disks => {
-                    let disk_read =
-                        sum_rates(snapshot.hardware.disks.iter().filter_map(|disk| disk.read));
-                    let disk_write =
-                        sum_rates(snapshot.hardware.disks.iter().filter_map(|disk| disk.write));
-                    status_row(
-                        ui,
-                        Destination::Panel(Panel::DiskSpeeds),
-                        "Диски",
-                        format!("Чт {}  Зап {}", rate(disk_read), rate(disk_write)),
-                        String::new(),
-                        theme::DISK,
-                    );
-                }
-                WidgetSection::Temperature => {
-                    let sensors = &snapshot.hardware.sensors;
-                    let hottest = hottest_sensor(sensors);
-                    status_row(
-                        ui,
-                        Destination::Overview,
-                        "Температура",
-                        hottest.map_or_else(|| "—".into(), |(_, value)| format!("{value:.0} °C")),
-                        hottest.map_or_else(
-                            || sensor_state_message(sensors, None).into(),
-                            |(reading, _)| format!("{} · {}", reading.device, reading.name),
-                        ),
-                        theme::TEMP,
-                    );
-                }
-                WidgetSection::Processes => {
-                    Destination::Panel(Panel::Processes).link(
-                        ui,
-                        egui::RichText::new("Топ процессов")
-                            .color(theme::MUTED)
-                            .strong()
-                            .size(14.0),
-                    );
-                    let cpu_process = snapshot.by_cpu.first();
-                    process_summary_card(
-                        ui,
-                        "CPU",
-                        cpu_process.map(|process| format!("{:.1}%", process.cpu)),
-                        cpu_process,
-                        theme::CPU,
-                    );
-                    let memory_process = snapshot.by_memory.first();
-                    process_summary_card(
-                        ui,
-                        "ПАМЯТЬ",
-                        memory_process.map(|process| bytes(process.memory)),
-                        memory_process,
-                        theme::RAM,
-                    );
-                }
-                WidgetSection::FreeSpace => volume_summary_card(ui, snapshot),
-            }
-        }
-    });
-}
-
-fn process_summary_card(
-    ui: &mut egui::Ui,
-    title: &str,
-    value: Option<String>,
-    process: Option<&Process>,
-    accent: egui::Color32,
-) {
-    theme::card(8).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.colored_label(accent, egui::RichText::new(title).strong().size(11.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(value.unwrap_or_else(|| "Нет данных".into()))
-                        .color(accent)
-                        .monospace()
-                        .strong()
-                        .size(12.0),
-                );
-            });
-        });
-        if let Some(process) = process {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{} · PID {}", process.name, process.pid))
-                        .color(theme::MUTED),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&process.name);
-        }
-    });
-}
-
-fn volume_summary_card(ui: &mut egui::Ui, snapshot: &Snapshot) {
-    theme::card(8).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        Destination::Panel(Panel::Volumes).link(
-            ui,
-            egui::RichText::new("Свободное место")
-                .color(theme::MUTED)
-                .strong()
-                .size(11.0),
-        );
-        if snapshot.volumes.is_empty() {
-            ui.colored_label(theme::MUTED, "Нет данных о томах");
-            return;
-        }
-        for volume in &snapshot.volumes {
-            ui.horizontal(|ui| {
-                ui.strong(&volume.mount);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.colored_label(
-                        theme::MUTED,
-                        format!("{} / {}", bytes(volume.free), bytes(volume.total)),
-                    );
-                });
-            });
-            let used = (volume.total != 0).then(|| {
-                100.0 * volume.total.saturating_sub(volume.free) as f32 / volume.total as f32
-            });
-            theme::meter(ui, used, theme::DISK);
-        }
-    });
-}
-
 fn rate(value: Option<f64>) -> String {
     value.map_or_else(
         || "—".into(),
@@ -1050,32 +455,289 @@ fn rate(value: Option<f64>) -> String {
     )
 }
 
-fn status_row(
+fn show_cards(
     ui: &mut egui::Ui,
-    destination: Destination,
-    title: &str,
-    value: String,
-    details: String,
-    accent: egui::Color32,
+    data: &Snapshot,
+    pinned: Option<&str>,
+    alerts: &Mutex<crate::alerts::AlertManager>,
 ) {
-    theme::value_row(
-        ui,
-        |ui| {
-            destination.link(
-                ui,
-                egui::RichText::new(title).color(accent).strong().size(12.0),
+    let adapter = data.hardware.gpus.iter().max_by(|a, b| {
+        a.utilization
+            .unwrap_or(-1.0)
+            .total_cmp(&b.utilization.unwrap_or(-1.0))
+            .then_with(|| a.dedicated.cmp(&b.dedicated))
+    });
+    let gpu_load = adapter.and_then(|gpu| gpu.utilization);
+    let model = adapter.map_or_else(|| "Адаптер не определён".into(), |gpu| gpu.name.clone());
+    let video_memory = adapter
+        .and_then(|gpu| gpu.dedicated)
+        .map_or_else(|| "—".into(), bytes);
+    let sensors = &data.hardware.sensors;
+    let [cpu, gpu, disk, fan] =
+        crate::hardware_ui::sensor_summary(crate::hardware_ui::readings(sensors));
+    let hottest = [cpu, gpu, disk]
+        .into_iter()
+        .flatten()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b));
+    let (temperature, temperature_source) = hottest.map_or_else(
+        || {
+            (
+                "—".into(),
+                match sensors {
+                    Sensors::Offline => "LocalSensors не подключён",
+                    Sensors::InvalidResponse => "Ошибка ответа LocalSensors",
+                    Sensors::Online(_) => "Нет показаний температуры",
+                }
+                .into(),
             )
         },
-        &value,
+        |(reading, value)| {
+            (
+                format!("{value:.0} °C"),
+                format!("{} · {}", reading.device, reading.name),
+            )
+        },
     );
-    if !details.is_empty() {
-        detail_line(ui, details);
+    let (fan_rpm, fan_name) = fan.map_or_else(
+        || ("—".into(), "Нет показаний вентилятора".into()),
+        |(reading, rpm)| {
+            (
+                format!("{rpm:.0} об/мин"),
+                format!("{} · {}", reading.name, reading.device),
+            )
+        },
+    );
+    let (leader_vram, leader_name) = data
+        .hardware
+        .gpu_processes
+        .iter()
+        .filter_map(|(&pid, usage)| {
+            usage
+                .dedicated
+                .filter(|&value| value > 0)
+                .map(|value| (pid, value))
+        })
+        .max_by_key(|&(_, value)| value)
+        .map_or_else(
+            || ("—".into(), "Нет показаний по процессам".into()),
+            |(pid, value)| {
+                (
+                    bytes(value),
+                    crate::hardware_ui::gpu_process_name(&data.by_memory, pid),
+                )
+            },
+        );
+    let network = &data.networks;
+    let rx = sum_rates(network.iter().filter_map(|adapter| adapter.received));
+    let tx = sum_rates(network.iter().filter_map(|adapter| adapter.transmitted));
+    let disks = &data.hardware.disks;
+    let read = sum_rates(disks.iter().filter_map(|disk| disk.read));
+    let write = sum_rates(disks.iter().filter_map(|disk| disk.write));
+    let (process_cpu, process_details) = if let Some(name) = pinned {
+        let (count, cpu, memory) = pinned_process_summary(data, name);
+        let details = if count == 0 {
+            format!("{name} · не запущен")
+        } else {
+            format!("{name} · {}", bytes(memory))
+        };
+        (cpu, details)
+    } else if let Some(process) = data.by_cpu.iter().find(|process| process.cpu > 0.0) {
+        (
+            Some(process.cpu),
+            format!("{} · {}", process.name, bytes(process.memory)),
+        )
+    } else {
+        (None, "Нет активных процессов".into())
+    };
+    let alerts = alerts.lock().unwrap();
+    let warning = ["cpu", "ram", "gpu", "temperature:", "volume:", "storage:"]
+        .map(|prefix| alerts.has_active_prefix(prefix));
+    drop(alerts);
+    let tiles = [
+        (
+            "Процессор",
+            crate::percent(data.cpu),
+            format!("{} логических процессоров", data.logical_cpus),
+            data.cpu,
+            theme::CPU,
+            warning[0],
+            Destination::History(HistoryMetric::Cpu),
+        ),
+        (
+            "Оперативная память",
+            crate::percent(data.memory_percent()),
+            format!(
+                "{} из {} занято",
+                bytes(data.used_memory()),
+                bytes(data.total_memory)
+            ),
+            data.memory_percent(),
+            theme::RAM,
+            warning[1],
+            Destination::History(HistoryMetric::Ram),
+        ),
+        (
+            "Видеокарта",
+            crate::percent(gpu_load),
+            model,
+            gpu_load,
+            theme::GPU,
+            warning[2],
+            Destination::Panel(Panel::Gpu),
+        ),
+        (
+            "Видеопамять",
+            video_memory,
+            "Выделенная память GPU".into(),
+            None,
+            theme::GPU,
+            false,
+            Destination::Panel(Panel::Gpu),
+        ),
+        (
+            "Температура",
+            temperature,
+            temperature_source,
+            None,
+            theme::TEMP,
+            warning[3],
+            Destination::Overview,
+        ),
+        (
+            "Охлаждение",
+            fan_rpm,
+            fan_name,
+            None,
+            theme::TEMP,
+            false,
+            Destination::Overview,
+        ),
+        (
+            "Сеть",
+            format!("Вх. {}", rate(rx)),
+            format!("Отправка {}", rate(tx)),
+            None,
+            theme::NETWORK,
+            false,
+            Destination::Panel(Panel::Network),
+        ),
+        (
+            "Диски",
+            format!("Чт. {}", rate(read)),
+            format!("Запись {}", rate(write)),
+            None,
+            theme::DISK,
+            warning[4] || warning[5],
+            Destination::Panel(Panel::DiskSpeeds),
+        ),
+        (
+            "Лидер по VRAM",
+            leader_vram,
+            leader_name,
+            None,
+            theme::GPU,
+            false,
+            Destination::Panel(Panel::Processes),
+        ),
+        (
+            if pinned.is_some() {
+                "Мой процесс"
+            } else {
+                "Лидер по CPU"
+            },
+            crate::percent(process_cpu),
+            process_details,
+            process_cpu,
+            theme::CPU,
+            false,
+            Destination::Panel(Panel::Processes),
+        ),
+    ];
+    for (title, value, detail, load, accent, warning, destination) in tiles {
+        widget_tile(
+            ui,
+            title,
+            &value,
+            &detail,
+            load,
+            if warning { theme::ALERT } else { accent },
+            destination,
+        );
     }
+}
+
+fn widget_tile(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &str,
+    detail: &str,
+    load: Option<f32>,
+    color: egui::Color32,
+    destination: Destination,
+) {
+    theme::card(0)
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(CARD_CONTENT_HEIGHT);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            theme::value_row(
+                ui,
+                |ui| {
+                    destination.link(
+                        ui,
+                        egui::RichText::new(title).color(color).strong().size(13.0),
+                    )
+                },
+                value,
+            );
+            ui.add(egui::Label::new(egui::RichText::new(detail).color(theme::MUTED)).truncate())
+                .on_hover_text(detail);
+            if load.is_some() {
+                theme::meter(ui, load, color);
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::Process;
+
+    #[test]
+    fn card_height_is_equal_with_and_without_a_meter() {
+        let ctx = egui::Context::default();
+        let mut heights = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(245.0, 565.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                theme::apply(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for load in [Some(60.0), None] {
+                        let before = ui.next_widget_position().y;
+                        widget_tile(
+                            ui,
+                            "Оперативная память",
+                            "60.0%",
+                            &"Длинное имя процесса ".repeat(30),
+                            load,
+                            theme::RAM,
+                            Destination::Overview,
+                        );
+                        heights.push(ui.next_widget_position().y - before);
+                    }
+                });
+            },
+        );
+        assert_eq!(heights[0], heights[1]);
+        assert!((62.0..=73.0).contains(&heights[0]));
+    }
 
     #[test]
     fn pinned_process_tracks_executable_name_across_instances() {
@@ -1151,63 +813,40 @@ mod tests {
     }
 
     #[test]
-    fn settings_preserve_selection_and_negative_monitor_coordinates() {
+    fn settings_preserve_pinned_process_and_negative_monitor_coordinates() {
         let prefs = Preferences::from_value(&json!({
-            "layout_version": 1,
-            "metrics": ["GPU", "FPS"], "size": [415, 540], "position": [-1400, 80],
-            "pinned": true, "compact_mode": true
+            "layout_version": LAYOUT_VERSION,
+            "process_name": "Worker.exe",
+            "size": [310, 700],
+            "position": [-1400, 80],
+            "pinned": true
         }));
-        assert!(prefs.metrics == [Metric::Gpu, Metric::Fps]);
+        assert_eq!(prefs.process_name.as_deref(), Some("Worker.exe"));
         assert_eq!(prefs.position, Some([-1400, 80]));
-        assert_eq!(prefs.size, [415.0, 540.0]);
+        assert_eq!(prefs.size, [310.0, 700.0]);
         assert!(prefs.pinned);
-        assert!(prefs.compact_mode);
     }
 
     #[test]
-    fn selected_sensor_id_survives_when_the_sensor_is_unavailable() {
+    fn old_widget_migrates_to_vertical_cards_and_retains_position() {
         let prefs = Preferences::from_value(&json!({
-            "metrics": ["sensor:/gpu/temperature/1", "FPS"]
+            "layout_version":1, "size":[450,280], "compact_mode":true,
+            "position":[20,30], "process_name":"Worker.exe", "pinned":true
         }));
-        assert_eq!(
-            prefs.metrics[0],
-            Metric::Sensor("/gpu/temperature/1".into())
-        );
-        assert_eq!(
-            prefs.metrics[0].label(&[]),
-            "Нет датчика · /gpu/temperature/1"
-        );
+        assert_eq!(prefs.size, DEFAULT_SIZE);
+        assert_eq!(prefs.position, Some([20, 30]));
+        assert_eq!(prefs.process_name.as_deref(), Some("Worker.exe"));
+        assert!(prefs.pinned);
     }
 
     #[test]
-    fn sensor_status_distinguishes_offline_provider_from_missing_sensor() {
-        assert_eq!(
-            sensor_state_message(&Sensors::Offline, Some("/gpu/temp/1")),
-            "LocalSensors не подключён"
-        );
-        assert_eq!(
-            sensor_state_message(&Sensors::Online(Vec::new()), Some("/gpu/temp/1")),
-            "Выбранный датчик отсутствует в ответе"
-        );
-        assert_eq!(
-            sensor_state_message(&Sensors::InvalidResponse, None),
-            "Ошибка ответа LocalSensors"
-        );
-    }
-
-    #[test]
-    fn elapsed_status_uses_readable_units() {
-        assert_eq!(duration_label(Duration::ZERO), "только что");
-        assert_eq!(duration_label(Duration::from_secs(125)), "2 мин назад");
-    }
-
-    #[test]
-    fn old_widget_settings_migrate_to_a_tall_layout() {
+    fn eight_card_widget_keeps_its_width_and_gains_room_for_new_cards() {
         let prefs = Preferences::from_value(&json!({
-            "metrics": ["CPU", "RAM"], "size": [360, 240]
+            "layout_version":2, "size":[260,590], "position":[20,30], "pinned":true
         }));
-        assert_eq!(prefs.size, [360.0, DEFAULT_SIZE[1]]);
-        assert!(!prefs.compact_mode);
+        assert_eq!(prefs.size, [260.0, DEFAULT_SIZE[1]]);
+        assert_eq!(prefs.position, Some([20, 30]));
+        assert!(prefs.pinned);
     }
 
     #[test]
@@ -1239,15 +878,5 @@ mod tests {
             bottom: 600,
         };
         assert_eq!(centered_position_in(work_area, [1000, 900]), [0, 0]);
-    }
-
-    #[test]
-    fn compact_mode_uses_a_short_window_without_changing_saved_height() {
-        let saved_size = [360.0, 740.0];
-        assert_eq!(
-            widget_window_size(saved_size, true),
-            [360.0, COMPACT_HEIGHT]
-        );
-        assert_eq!(widget_window_size(saved_size, false), saved_size);
     }
 }
