@@ -42,7 +42,12 @@ impl GameMode {
         if let Some(capture) = self.capture.as_mut()
             && let Ok(Some(exit)) = capture.child.try_wait()
         {
-            let parse_error = capture.frames.lock().unwrap().error.clone();
+            let parse_error = capture
+                .frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .error
+                .clone();
             self.status = Some(match parse_error {
                 Some(error) => format!("Не удалось разобрать вывод PresentMon: {error}"),
                 None if exit.success() => "Захват завершён".into(),
@@ -304,9 +309,14 @@ impl Capture {
         let target = Arc::clone(&frames);
         std::thread::spawn(move || {
             let result = read_frames(stdout, |chain, frame| {
-                target.lock().unwrap().record(chain, frame);
+                target
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record(chain, frame);
             });
-            let mut frames = target.lock().unwrap();
+            let mut frames = target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             frames.error = result.err();
             frames.finished = true;
         });
@@ -320,7 +330,10 @@ impl Capture {
     }
 
     fn show(&self, ui: &mut egui::Ui) {
-        let frames = self.frames.lock().unwrap();
+        let frames = self
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(error) = &frames.error {
             ui.colored_label(theme::DISK, format!("Ошибка вывода PresentMon: {error}"));
             return;

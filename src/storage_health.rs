@@ -338,7 +338,9 @@ impl StorageHealth {
         std::thread::spawn(move || {
             let result = query();
             if let Ok(disks) = &result {
-                *alert_warnings.lock().unwrap() = storage_warnings(disks);
+                *alert_warnings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = storage_warnings(disks);
             }
             let _ = sender.send(result);
         });
@@ -349,7 +351,10 @@ impl StorageHealth {
             return;
         };
         let warnings = storage_warnings(disks);
-        let mut current = self.alert_warnings.lock().unwrap();
+        let mut current = self
+            .alert_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != warnings {
             *current = warnings;
         }

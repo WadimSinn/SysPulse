@@ -195,17 +195,28 @@ impl Default for Widget {
 
 impl Drop for Widget {
     fn drop(&mut self) {
-        self.state.lock().unwrap().save(true);
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .save(true);
     }
 }
 
 impl Widget {
     pub fn pinned_process(&self) -> Option<String> {
-        self.state.lock().unwrap().prefs.process_name.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefs
+            .process_name
+            .clone()
     }
 
     pub fn set_pinned_process(&self, ctx: &egui::Context, name: Option<String>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut prefs = state.prefs.clone();
         prefs.process_name = name;
         state.update(prefs);
@@ -217,7 +228,10 @@ impl Widget {
     }
 
     pub fn show_settings(&mut self, ui: &mut egui::Ui) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut prefs = state.prefs.clone();
         ui.heading("Виджет");
         if ui.checkbox(&mut prefs.pinned, "Поверх окон").changed() {
@@ -257,7 +271,11 @@ impl Widget {
         let pinned_mode = Arc::clone(&self.pinned_mode);
         let state = Arc::clone(&self.state);
         let monitor = Arc::clone(monitor);
-        let prefs = state.lock().unwrap().prefs.clone();
+        let prefs = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefs
+            .clone();
         let (size, placed) = self
             .placement
             .get_or_insert_with(|| (prefs.size, Arc::default()));
@@ -276,7 +294,9 @@ impl Widget {
                 .with_window_level(window_level(prefs.pinned)),
             move |ctx, _| {
                 if ctx.input(|input| input.viewport().close_requested()) {
-                    let mut state = state.lock().unwrap();
+                    let mut state = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let mut prefs = state.prefs.clone();
                     read_geometry(ctx, &mut prefs);
                     state.update(prefs);
@@ -287,7 +307,11 @@ impl Widget {
                     return;
                 }
                 ctx.request_repaint_after(SAMPLE_INTERVAL);
-                let mut prefs = state.lock().unwrap().prefs.clone();
+                let mut prefs = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .prefs
+                    .clone();
                 let previous_pinned = pinned_mode.swap(prefs.pinned as u8, Ordering::Relaxed);
                 if previous_pinned != UNINITIALIZED_LEVEL && previous_pinned != prefs.pinned as u8 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(
@@ -319,19 +343,27 @@ impl Widget {
                     .frame(theme::canvas(10))
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            let monitor = monitor.lock().unwrap();
+                            let monitor = monitor
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             show_cards(
                                 ui,
                                 &monitor.snapshot,
                                 prefs.process_name.as_deref(),
                                 &alerts,
                             );
-                            if state.lock().unwrap().save_failed {
+                            if state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .save_failed
+                            {
                                 ui.colored_label(theme::MUTED, "Настройки виджета не сохранены");
                             }
                         });
                     });
-                let mut state = state.lock().unwrap();
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.update(prefs);
                 state.save(false);
             },
@@ -468,10 +500,23 @@ fn show_cards(
             .then_with(|| a.dedicated.cmp(&b.dedicated))
     });
     let gpu_load = adapter.and_then(|gpu| gpu.utilization);
-    let model = adapter.map_or_else(|| "Адаптер не определён".into(), |gpu| gpu.name.clone());
+    let model = adapter.map_or_else(
+        || "Адаптер не определён".into(),
+        |gpu| {
+            let [clock, _, _] = crate::hardware_ui::gpu_extra_readings(&data.hardware, &gpu.name);
+            clock.map_or_else(
+                || gpu.name.clone(),
+                |(_, mhz)| format!("{mhz:.0} МГц · {}", gpu.name),
+            )
+        },
+    );
     let video_memory = adapter
         .and_then(|gpu| gpu.dedicated)
         .map_or_else(|| "—".into(), bytes);
+    let shared_memory = adapter.and_then(|gpu| gpu.shared).map_or_else(
+        || "Занятая выделенная память".into(),
+        |value| format!("Общая память · {}", bytes(value)),
+    );
     let sensors = &data.hardware.sensors;
     let [cpu, gpu, disk, fan] =
         crate::hardware_ui::sensor_summary(crate::hardware_ui::readings(sensors));
@@ -538,18 +583,20 @@ fn show_cards(
         let details = if count == 0 {
             format!("{name} · не запущен")
         } else {
-            format!("{name} · {}", bytes(memory))
+            format!("RAM {} · {name}", bytes(memory))
         };
         (cpu, details)
     } else if let Some(process) = data.by_cpu.iter().find(|process| process.cpu > 0.0) {
         (
             Some(process.cpu),
-            format!("{} · {}", process.name, bytes(process.memory)),
+            format!("RAM {} · {}", bytes(process.memory), process.name),
         )
     } else {
         (None, "Нет активных процессов".into())
     };
-    let alerts = alerts.lock().unwrap();
+    let alerts = alerts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let warning = ["cpu", "ram", "gpu", "temperature:", "volume:", "storage:"]
         .map(|prefix| alerts.has_active_prefix(prefix));
     drop(alerts);
@@ -588,7 +635,7 @@ fn show_cards(
         (
             "Видеопамять",
             video_memory,
-            "Выделенная память GPU".into(),
+            shared_memory,
             None,
             theme::GPU,
             false,
@@ -614,8 +661,8 @@ fn show_cards(
         ),
         (
             "Сеть",
-            format!("Вх. {}", rate(rx)),
-            format!("Отправка {}", rate(tx)),
+            rate(rx),
+            rate(tx),
             None,
             theme::NETWORK,
             false,
@@ -623,8 +670,8 @@ fn show_cards(
         ),
         (
             "Диски",
-            format!("Чт. {}", rate(read)),
-            format!("Запись {}", rate(write)),
+            rate(read),
+            rate(write),
             None,
             theme::DISK,
             warning[4] || warning[5],
@@ -654,24 +701,42 @@ fn show_cards(
         ),
     ];
     for (title, value, detail, load, accent, warning, destination) in tiles {
+        let readout = match destination {
+            Destination::Panel(Panel::Network) => {
+                TileReadout::Pair([("Приём", &value), ("Отправка", &detail)])
+            }
+            Destination::Panel(Panel::DiskSpeeds) => {
+                TileReadout::Pair([("Чтение", &value), ("Запись", &detail)])
+            }
+            _ => TileReadout::Single {
+                value: &value,
+                detail: &detail,
+                load,
+            },
+        };
         widget_tile(
             ui,
             title,
-            &value,
-            &detail,
-            load,
+            readout,
             if warning { theme::ALERT } else { accent },
             destination,
         );
     }
 }
 
+enum TileReadout<'a> {
+    Single {
+        value: &'a str,
+        detail: &'a str,
+        load: Option<f32>,
+    },
+    Pair([(&'a str, &'a str); 2]),
+}
+
 fn widget_tile(
     ui: &mut egui::Ui,
     title: &str,
-    value: &str,
-    detail: &str,
-    load: Option<f32>,
+    readout: TileReadout<'_>,
     color: egui::Color32,
     destination: Destination,
 ) {
@@ -680,23 +745,52 @@ fn widget_tile(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(CARD_CONTENT_HEIGHT);
-            ui.spacing_mut().item_spacing.y = 3.0;
-            theme::value_row(
-                ui,
-                |ui| {
-                    destination.link(
-                        ui,
-                        egui::RichText::new(title).color(color).strong().size(13.0),
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let heading = |ui: &mut egui::Ui| {
+                destination.link(
+                    ui,
+                    egui::RichText::new(title).color(color).strong().size(13.0),
+                )
+            };
+            match readout {
+                TileReadout::Single {
+                    value,
+                    detail,
+                    load,
+                } => {
+                    ui.horizontal(|ui| {
+                        heading(ui);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            widget_number(ui, value, 20.0);
+                        });
+                    });
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(detail).color(theme::MUTED))
+                            .truncate(),
                     )
-                },
-                value,
-            );
-            ui.add(egui::Label::new(egui::RichText::new(detail).color(theme::MUTED)).truncate())
-                .on_hover_text(detail);
-            if load.is_some() {
-                theme::meter(ui, load, color);
+                    .on_hover_text(detail);
+                    if load.is_some() {
+                        theme::meter(ui, load, color);
+                    }
+                }
+                TileReadout::Pair(rates) => {
+                    heading(ui);
+                    ui.columns(2, |columns| {
+                        for (column, (label, value)) in columns.iter_mut().zip(rates) {
+                            column.label(egui::RichText::new(label).color(theme::MUTED).size(11.0));
+                            widget_number(column, value, 16.0);
+                        }
+                    });
+                }
             }
         });
+}
+
+fn widget_number(ui: &mut egui::Ui, value: &str, size: f32) {
+    let width_per_character = ui.available_width() / value.chars().count().max(1) as f32;
+    let size = (width_per_character / 0.65).clamp(12.0, size);
+    ui.add(egui::Label::new(egui::RichText::new(value).monospace().strong().size(size)).truncate())
+        .on_hover_text(value);
 }
 
 #[cfg(test)]
@@ -724,18 +818,30 @@ mod tests {
                         widget_tile(
                             ui,
                             "Оперативная память",
-                            "60.0%",
-                            &"Длинное имя процесса ".repeat(30),
-                            load,
+                            TileReadout::Single {
+                                value: "60.0%",
+                                detail: &"Длинное имя процесса ".repeat(30),
+                                load,
+                            },
                             theme::RAM,
                             Destination::Overview,
                         );
                         heights.push(ui.next_widget_position().y - before);
                     }
+                    let before = ui.next_widget_position().y;
+                    widget_tile(
+                        ui,
+                        "Сеть",
+                        TileReadout::Pair([("Приём", "125.0 МиБ/с"), ("Отправка", "3.2 КиБ/с")]),
+                        theme::NETWORK,
+                        Destination::Overview,
+                    );
+                    heights.push(ui.next_widget_position().y - before);
                 });
             },
         );
         assert_eq!(heights[0], heights[1]);
+        assert_eq!(heights[0], heights[2]);
         assert!((62.0..=73.0).contains(&heights[0]));
     }
 

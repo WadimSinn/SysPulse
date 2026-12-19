@@ -142,7 +142,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         #[cfg(windows)]
                         let hardware_data = hardware.collect();
-                        let mut monitor = source.lock().unwrap();
+                        let mut monitor = source
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         monitor.refresh();
                         #[cfg(windows)]
                         monitor.set_hardware(hardware_data);
@@ -184,15 +186,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         drop(monitor);
                         #[cfg(windows)]
                         {
-                            let settings = worker_settings.lock().unwrap().clone();
-                            let storage_warnings = worker_storage_warnings.lock().unwrap().clone();
-                            worker_alerts.lock().unwrap().update(
-                                metrics,
-                                &volumes,
-                                &storage_warnings,
-                                &settings,
-                                Instant::now(),
-                            );
+                            let settings = worker_settings
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            let storage_warnings = worker_storage_warnings
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            worker_alerts
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .update(
+                                    metrics,
+                                    &volumes,
+                                    &storage_warnings,
+                                    &settings,
+                                    Instant::now(),
+                                );
                         }
                     }
                 })?;
@@ -386,17 +397,26 @@ impl eframe::App for Dashboard {
         }
         ctx.request_repaint_after(SAMPLE_INTERVAL);
         let now = Instant::now();
-        let monitor = self.monitor.lock().unwrap();
+        let monitor = self
+            .monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(windows)]
         let mut settings_changed = false;
         #[cfg(windows)]
-        let mut settings = self.settings.lock().unwrap();
+        let mut settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(windows)]
         if jump_panel == Some(settings::Panel::Gpu) && !settings.is_visible(settings::Panel::Gpu) {
             self.widget_panel = jump_panel;
         }
         #[cfg(windows)]
-        let mut alert_manager = self.alerts.lock().unwrap();
+        let mut alert_manager = self
+            .alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(windows)]
         let panels: Vec<_> = settings
             .panel_order
@@ -514,8 +534,7 @@ impl eframe::App for Dashboard {
                                     .unwrap_or(panel);
                                 show_dashboard_panel(target, ui, &monitor, now, &mut panel_ui);
                                 shown.extend(disk_group);
-                            } else if panel == settings::Panel::Processes {
-                                show_dashboard_panel(panel, ui, &monitor, now, &mut panel_ui);
+                            } else if hardware_pair.contains(&panel) {
                                 show_dashboard_pair(
                                     ui,
                                     &panels,
@@ -525,18 +544,6 @@ impl eframe::App for Dashboard {
                                     &mut panel_ui,
                                 );
                                 shown.extend(hardware_pair);
-                            } else if hardware_pair.contains(&panel) {
-                                if !panels.contains(&settings::Panel::Processes) {
-                                    show_dashboard_pair(
-                                        ui,
-                                        &panels,
-                                        hardware_pair,
-                                        &monitor,
-                                        now,
-                                        &mut panel_ui,
-                                    );
-                                    shown.extend(hardware_pair);
-                                }
                             } else {
                                 show_dashboard_group(
                                     ui,
@@ -624,7 +631,7 @@ impl Dashboard {
             self.settings_error = self
                 .settings
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .save()
                 .err()
                 .map(|error| format!("Настройки не сохранены: {error}"));
